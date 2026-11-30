@@ -1,0 +1,18 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+.externalNativeBuild/
+.cxx/
+captures/
+
+# Android Studio
+.idea/
+*.iml
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Machine-specific Gradle JVM configuration
+**/gradle-daemon-jvm.properties
