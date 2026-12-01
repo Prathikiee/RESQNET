@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.resqnet.app.ui.theme.ResqConfirmContainer
 import com.resqnet.app.ui.theme.ResqConfirmText
+import com.resqnet.app.ui.theme.ResqDark
 import com.resqnet.app.ui.theme.ResqRed
 
 @Composable
@@ -46,14 +47,18 @@ fun SosConfirmationCard(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Text(text = "Emergency: $selectedEmergency")
+                Text(
+                    text = "Emergency: $selectedEmergency",
+                    color = ResqDark,
+                )
 
                 Text(
                     text = "Message: ${
                         emergencyMessage.ifBlank {
                             "No additional details"
                         }
-                    }"
+                    }",
+                    color = ResqDark,
                 )
 
                 if (!sosConfirmed) {

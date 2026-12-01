@@ -1,6 +1,8 @@
 package com.resqnet.app.ui.sos
 
+import com.resqnet.app.domain.sos.LocationPermissionStatus
 import com.resqnet.app.domain.sos.SosDraft
+import com.resqnet.app.domain.sos.SosLocation
 
 data class SosUiState(
     val selectedEmergency: String = "",
@@ -8,6 +10,11 @@ data class SosUiState(
     val showConfirmation: Boolean = false,
     val sosConfirmed: Boolean = false,
     val preparedDraft: SosDraft? = null,
+    val location: SosLocation = SosLocation.unavailable(),
+    val locationPermissionStatus: LocationPermissionStatus = LocationPermissionStatus.UNKNOWN,
+    val hasRequestedLocationPermission: Boolean = false,
+    val isLocationPermissionPermanentlyDenied: Boolean = false,
+    val isFetchingLocation: Boolean = false,
     val availableEmergencies: List<String> = listOf("Medical", "Flood", "Fire", "Other"),
 ) {
     val isPrepareEnabled: Boolean
