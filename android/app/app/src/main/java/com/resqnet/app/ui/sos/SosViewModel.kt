@@ -3,11 +3,15 @@ package com.resqnet.app.ui.sos
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.resqnet.app.domain.sos.EmergencyCategory
+import com.resqnet.app.domain.sos.LocalOnlySosSubmissionGateway
 import com.resqnet.app.domain.sos.LocationPermissionStatus
 import com.resqnet.app.domain.sos.LocationStatus
+import com.resqnet.app.domain.sos.SosDeliveryState
 import com.resqnet.app.domain.sos.SosDraftFactory
 import com.resqnet.app.domain.sos.SosLocation
 import com.resqnet.app.domain.sos.SosLocationProvider
+import com.resqnet.app.domain.sos.SosSubmissionGateway
+import com.resqnet.app.domain.sos.SosSubmissionResult
 import com.resqnet.app.domain.sos.UnavailableSosLocationProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +27,7 @@ class SosViewModel(
     private val locationProvider: SosLocationProvider = UnavailableSosLocationProvider(),
     coroutineScope: CoroutineScope? = null,
     private val locationDebugLogger: (String) -> Unit = {},
+    private val submissionGateway: SosSubmissionGateway = LocalOnlySosSubmissionGateway(),
 ) : ViewModel() {
 
     constructor() : this(
@@ -30,11 +35,14 @@ class SosViewModel(
         locationProvider = UnavailableSosLocationProvider(),
         coroutineScope = null,
         locationDebugLogger = {},
+        submissionGateway = LocalOnlySosSubmissionGateway(),
     )
 
     private val scope: CoroutineScope = coroutineScope ?: viewModelScope
     private var locationFetchJob: Job? = null
     private var locationRequestId: Long = 0L
+    private var submissionJob: Job? = null
+    private var submissionRequestId: Long = 0L
 
     private val _uiState = MutableStateFlow(SosUiState())
     val uiState: StateFlow<SosUiState> = _uiState.asStateFlow()
@@ -235,6 +243,9 @@ class SosViewModel(
     }
 
     fun onEmergencySelected(category: String) {
+        if (_uiState.value.selectedEmergency != category) {
+            cancelPendingSubmission()
+        }
         _uiState.update { currentState ->
             if (currentState.selectedEmergency != category) {
                 currentState.copy(
@@ -243,6 +254,8 @@ class SosViewModel(
                     showConfirmation = false,
                     sosConfirmed = false,
                     preparedDraft = null,
+                    deliveryState = SosDeliveryState.READY,
+                    submissionResult = null,
                 )
             } else {
                 currentState
@@ -251,23 +264,31 @@ class SosViewModel(
     }
 
     fun onEmergencyMessageChanged(message: String) {
+        cancelPendingSubmission()
         _uiState.update { currentState ->
             currentState.copy(
                 emergencyMessage = message,
                 showConfirmation = false,
                 sosConfirmed = false,
                 preparedDraft = null,
+                deliveryState = SosDeliveryState.READY,
+                submissionResult = null,
             )
         }
     }
 
     fun onPrepareSos() {
+        if (_uiState.value.isPrepareEnabled) {
+            cancelPendingSubmission()
+        }
         _uiState.update { currentState ->
             if (currentState.isPrepareEnabled) {
                 currentState.copy(
                     showConfirmation = true,
                     sosConfirmed = false,
                     preparedDraft = null,
+                    deliveryState = SosDeliveryState.READY,
+                    submissionResult = null,
                 )
             } else {
                 currentState
@@ -294,17 +315,76 @@ class SosViewModel(
             currentState.copy(
                 sosConfirmed = true,
                 preparedDraft = draft,
+                deliveryState = SosDeliveryState.PREPARING_SOS,
+                submissionResult = null,
             )
         }
     }
 
+    fun submitConfirmedSos() {
+        val currentState = _uiState.value
+        val draft = currentState.preparedDraft
+        if (!currentState.sosConfirmed || draft == null) {
+            return
+        }
+
+        val requestId = ++submissionRequestId
+        submissionJob?.cancel()
+        submissionJob = scope.launch {
+            try {
+                val result = submissionGateway.submit(draft)
+                _uiState.update { state ->
+                    if (requestId != submissionRequestId ||
+                        !state.sosConfirmed ||
+                        state.preparedDraft?.messageId != draft.messageId
+                    ) {
+                        return@update state
+                    }
+                    state.copy(
+                        deliveryState = result.deliveryState,
+                        submissionResult = result,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { state ->
+                    if (requestId != submissionRequestId ||
+                        !state.sosConfirmed ||
+                        state.preparedDraft?.messageId != draft.messageId
+                    ) {
+                        return@update state
+                    }
+                    val failure = SosSubmissionResult.Failed(
+                        messageId = draft.messageId,
+                        deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+                        isRetryable = true,
+                    )
+                    state.copy(
+                        deliveryState = failure.deliveryState,
+                        submissionResult = failure,
+                    )
+                }
+            }
+        }
+    }
+
     fun onCancelSos() {
+        cancelPendingSubmission()
         _uiState.update { currentState ->
             currentState.copy(
                 showConfirmation = false,
                 sosConfirmed = false,
                 preparedDraft = null,
+                deliveryState = SosDeliveryState.READY,
+                submissionResult = null,
             )
         }
+    }
+
+    private fun cancelPendingSubmission() {
+        submissionRequestId++
+        submissionJob?.cancel()
+        submissionJob = null
     }
 }

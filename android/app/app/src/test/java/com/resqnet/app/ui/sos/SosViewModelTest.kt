@@ -3,9 +3,14 @@ package com.resqnet.app.ui.sos
 import com.resqnet.app.domain.sos.EmergencyCategory
 import com.resqnet.app.domain.sos.LocationPermissionStatus
 import com.resqnet.app.domain.sos.LocationStatus
+import com.resqnet.app.domain.sos.SosDeliveryState
+import com.resqnet.app.domain.sos.SosDraft
 import com.resqnet.app.domain.sos.SosDraftFactory
+import com.resqnet.app.domain.sos.SosGatewayAcknowledgement
 import com.resqnet.app.domain.sos.SosLocation
 import com.resqnet.app.domain.sos.SosLocationProvider
+import com.resqnet.app.domain.sos.SosSubmissionGateway
+import com.resqnet.app.domain.sos.SosSubmissionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -967,5 +972,341 @@ class SosViewModelTest {
         val state = viewModel.uiState.value
         assertEquals(LocationPermissionStatus.GRANTED_COARSE, state.locationPermissionStatus)
         assertEquals(LocationStatus.UNAVAILABLE, state.location.status)
+    }
+
+    @Test
+    fun onConfirmSos_withDefaultLocalGateway_generatesNoFalseGatewayAcknowledgement() {
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "local-confirm-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        )
+
+        assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
+        assertNull(viewModel.uiState.value.submissionResult)
+
+        viewModel.onEmergencySelected("Medical")
+        viewModel.onEmergencyMessageChanged("Need medical assistance")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+
+        val confirmedState = viewModel.uiState.value
+        assertTrue(confirmedState.sosConfirmed)
+        assertNotNull(confirmedState.preparedDraft)
+        assertEquals(SosDeliveryState.PREPARING_SOS, confirmedState.deliveryState)
+        assertFalse(confirmedState.deliveryState.isConfirmedByGatewayOrDashboard)
+        assertNull(confirmedState.submissionResult)
+
+        viewModel.submitConfirmedSos()
+
+        val submittedState = viewModel.uiState.value
+        assertTrue(submittedState.submissionResult is SosSubmissionResult.LocalOnly)
+        assertEquals(SosDeliveryState.PREPARING_SOS, submittedState.deliveryState)
+        assertFalse(submittedState.deliveryState.isConfirmedByGatewayOrDashboard)
+    }
+
+    @Test
+    fun submitConfirmedSos_withoutLocationPermission_stillSubmitsDraftWithUnavailableLocation() {
+        var submittedDraft: SosDraft? = null
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                submittedDraft = draft
+                return SosSubmissionResult.LocalOnly(messageId = draft.messageId)
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "no-loc-submit-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onLocationPermissionResult(fineGranted = false, coarseGranted = false)
+        viewModel.onEmergencySelected("Fire")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+
+        val capturedDraft = submittedDraft
+        assertNotNull(capturedDraft)
+        assertEquals("no-loc-submit-1", capturedDraft!!.messageId)
+        assertEquals(LocationStatus.UNAVAILABLE, capturedDraft.location.status)
+        assertTrue(viewModel.uiState.value.sosConfirmed)
+        assertFalse(viewModel.uiState.value.deliveryState.isConfirmedByGatewayOrDashboard)
+    }
+
+    @Test
+    fun submitConfirmedSos_whenGatewayAcknowledgesAndThenUserCancels_resetsDeliveryState() {
+        val ack = SosGatewayAcknowledgement(acknowledgementId = "ack-99")
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult =
+                SosSubmissionResult.GatewayAcknowledged(
+                    messageId = draft.messageId,
+                    deliveryState = SosDeliveryState.DELIVERED_TO_DASHBOARD,
+                    acknowledgement = ack,
+                )
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "ack-draft-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Flood")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+
+        val deliveredState = viewModel.uiState.value
+        assertEquals(SosDeliveryState.DELIVERED_TO_DASHBOARD, deliveredState.deliveryState)
+        assertEquals(
+            SosSubmissionResult.GatewayAcknowledged(
+                messageId = "ack-draft-1",
+                deliveryState = SosDeliveryState.DELIVERED_TO_DASHBOARD,
+                acknowledgement = ack,
+            ),
+            deliveredState.submissionResult,
+        )
+
+        viewModel.onCancelSos()
+        val cancelledState = viewModel.uiState.value
+        assertFalse(cancelledState.sosConfirmed)
+        assertNull(cancelledState.preparedDraft)
+        assertEquals(SosDeliveryState.READY, cancelledState.deliveryState)
+        assertNull(cancelledState.submissionResult)
+    }
+
+    @Test
+    fun submitConfirmedSos_whenGatewayThrowsException_setsFailedResult() {
+        val failingGateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                throw IllegalStateException("Gateway unavailable")
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "failing-draft-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = failingGateway,
+        )
+
+        viewModel.onEmergencySelected("Medical")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+
+        val state = viewModel.uiState.value
+        assertEquals(SosDeliveryState.REJECTED_OR_FAILED, state.deliveryState)
+        assertEquals(
+            SosSubmissionResult.Failed(
+                messageId = "failing-draft-1",
+                deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+                isRetryable = true,
+            ),
+            state.submissionResult,
+        )
+    }
+
+    @Test
+    fun submitConfirmedSos_overlappingSubmissionsForSameDraft_ignoresStaleNonCooperativeResult() {
+        val dispatcher = QueuedTestDispatcher()
+        val firstGate = CompletableDeferred<SosSubmissionResult>()
+        val secondGate = CompletableDeferred<SosSubmissionResult>()
+        var callCount = 0
+        val staleResult = SosSubmissionResult.Failed(
+            messageId = "same-draft-1",
+            deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+            isRetryable = true,
+        )
+        val newerAck = SosGatewayAcknowledgement(acknowledgementId = "ack-newer")
+        val newerResult = SosSubmissionResult.GatewayAcknowledged(
+            messageId = "same-draft-1",
+            deliveryState = SosDeliveryState.DELIVERED_TO_DASHBOARD,
+            acknowledgement = newerAck,
+        )
+
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                return if (++callCount == 1) {
+                    try {
+                        withContext(NonCancellable) {
+                            firstGate.await()
+                        }
+                    } catch (_: CancellationException) {
+                        staleResult
+                    }
+                } else {
+                    secondGate.await()
+                }
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "same-draft-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + dispatcher),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Fire")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+
+        viewModel.submitConfirmedSos()
+        dispatcher.runAll()
+        assertEquals(1, callCount)
+
+        viewModel.submitConfirmedSos()
+        dispatcher.runAll()
+        assertEquals(2, callCount)
+
+        secondGate.complete(newerResult)
+        dispatcher.runAll()
+        assertEquals(SosDeliveryState.DELIVERED_TO_DASHBOARD, viewModel.uiState.value.deliveryState)
+        assertEquals(newerResult, viewModel.uiState.value.submissionResult)
+
+        firstGate.complete(staleResult)
+        dispatcher.runAll()
+        assertEquals(SosDeliveryState.DELIVERED_TO_DASHBOARD, viewModel.uiState.value.deliveryState)
+        assertEquals(newerResult, viewModel.uiState.value.submissionResult)
+    }
+
+    @Test
+    fun submitConfirmedSos_cancelledOnQueuedDispatcher_doesNotApplyResult() {
+        val dispatcher = QueuedTestDispatcher()
+        val gate = CompletableDeferred<SosSubmissionResult>()
+        var cancelled = false
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                return try {
+                    gate.await()
+                } catch (e: CancellationException) {
+                    cancelled = true
+                    throw e
+                }
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "queued-cancel-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + dispatcher),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Other")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+        dispatcher.runAll()
+
+        viewModel.onEmergencyMessageChanged("Updated details")
+        dispatcher.runAll()
+
+        assertTrue(cancelled)
+        assertFalse(viewModel.uiState.value.sosConfirmed)
+        assertNull(viewModel.uiState.value.preparedDraft)
+        assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
+        assertNull(viewModel.uiState.value.submissionResult)
+
+        gate.complete(SosSubmissionResult.LocalOnly(messageId = "queued-cancel-1"))
+        dispatcher.runAll()
+
+        assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
+        assertNull(viewModel.uiState.value.submissionResult)
+    }
+
+    @Test
+    fun onPrepareSos_cancelsInFlightSubmissionOnQueuedDispatcher() {
+        val dispatcher = QueuedTestDispatcher()
+        val gate = CompletableDeferred<SosSubmissionResult>()
+        var cancelled = false
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                return try {
+                    gate.await()
+                } catch (e: CancellationException) {
+                    cancelled = true
+                    throw e
+                }
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "prepare-cancel-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + dispatcher),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Flood")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+        dispatcher.runAll()
+
+        viewModel.onPrepareSos()
+        dispatcher.runAll()
+
+        assertTrue(cancelled)
+        assertTrue(viewModel.uiState.value.showConfirmation)
+        assertFalse(viewModel.uiState.value.sosConfirmed)
+        assertNull(viewModel.uiState.value.preparedDraft)
+        assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
+        assertNull(viewModel.uiState.value.submissionResult)
+    }
+
+    @Test
+    fun onPrepareSos_nonCooperativeSubmissionCompletingLater_doesNotOverwriteResetState() {
+        val dispatcher = QueuedTestDispatcher()
+        val gate = CompletableDeferred<SosSubmissionResult>()
+        val staleAck = SosSubmissionResult.GatewayAcknowledged(
+            messageId = "prepare-stale-1",
+            deliveryState = SosDeliveryState.DELIVERED_TO_DASHBOARD,
+            acknowledgement = SosGatewayAcknowledgement(acknowledgementId = "ack-stale"),
+        )
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult =
+                withContext(NonCancellable) {
+                    gate.await()
+                }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "prepare-stale-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + dispatcher),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Flood")
+        viewModel.onPrepareSos()
+        viewModel.onConfirmSos()
+        viewModel.submitConfirmedSos()
+        dispatcher.runAll()
+
+        viewModel.onPrepareSos()
+        dispatcher.runAll()
+
+        gate.complete(staleAck)
+        dispatcher.runAll()
+
+        assertFalse(viewModel.uiState.value.sosConfirmed)
+        assertNull(viewModel.uiState.value.preparedDraft)
+        assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
+        assertNull(viewModel.uiState.value.submissionResult)
     }
 }
