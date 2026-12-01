@@ -17,10 +17,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,21 +37,12 @@ import com.resqnet.app.ui.theme.ResqRed
 
 @Composable
 fun SOSHomeScreen(
-    modifier: Modifier = Modifier
+    viewModel: SosViewModel,
+    modifier: Modifier = Modifier,
 ) {
-    var showConfirmation by rememberSaveable { mutableStateOf(false) }
-    var sosConfirmed by rememberSaveable { mutableStateOf(false) }
-    var selectedEmergency by rememberSaveable { mutableStateOf("") }
-    var emergencyMessage by rememberSaveable { mutableStateOf("") }
+    val uiState by viewModel.uiState.collectAsState()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-
-    val emergencies = listOf(
-        "Medical",
-        "Flood",
-        "Fire",
-        "Other"
-    )
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -110,7 +99,7 @@ fun SOSHomeScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            emergencies.chunked(2).forEach { rowItems ->
+            uiState.availableEmergencies.chunked(2).forEach { rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -118,15 +107,10 @@ fun SOSHomeScreen(
                     rowItems.forEach { name ->
                         EmergencyCard(
                             name = name,
-                            selected = selectedEmergency == name,
+                            selected = uiState.selectedEmergency == name,
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                if (selectedEmergency != name) {
-                                    selectedEmergency = name
-                                    emergencyMessage = ""
-                                    showConfirmation = false
-                                    sosConfirmed = false
-                                }
+                                viewModel.onEmergencySelected(name)
                             }
                         )
                     }
@@ -147,11 +131,9 @@ fun SOSHomeScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             OutlinedTextField(
-                value = emergencyMessage,
+                value = uiState.emergencyMessage,
                 onValueChange = {
-                    emergencyMessage = it
-                    showConfirmation = false
-                    sosConfirmed = false
+                    viewModel.onEmergencyMessageChanged(it)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = {
@@ -171,10 +153,9 @@ fun SOSHomeScreen(
             // Prepare SOS button
             Button(
                 onClick = {
-                    showConfirmation = true
-                    sosConfirmed = false
+                    viewModel.onPrepareSos()
                 },
-                enabled = selectedEmergency.isNotBlank(),
+                enabled = uiState.isPrepareEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp),
@@ -191,21 +172,20 @@ fun SOSHomeScreen(
                 )
             }
 
-            if (showConfirmation) {
+            if (uiState.showConfirmation) {
                 Spacer(modifier = Modifier.height(16.dp))
 
                 SosConfirmationCard(
-                    selectedEmergency = selectedEmergency,
-                    emergencyMessage = emergencyMessage,
-                    sosConfirmed = sosConfirmed,
+                    selectedEmergency = uiState.selectedEmergency,
+                    emergencyMessage = uiState.emergencyMessage,
+                    sosConfirmed = uiState.sosConfirmed,
                     onConfirm = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
-                        sosConfirmed = true
+                        viewModel.onConfirmSos()
                     },
                     onCancel = {
-                        showConfirmation = false
-                        sosConfirmed = false
+                        viewModel.onCancelSos()
                     }
                 )
             }
