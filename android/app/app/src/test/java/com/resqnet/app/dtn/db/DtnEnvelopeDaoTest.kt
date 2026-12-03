@@ -7,6 +7,7 @@ import com.resqnet.app.dtn.model.DtnEnvelope
 import com.resqnet.app.dtn.model.DtnPriority
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -15,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -28,7 +30,9 @@ class DtnEnvelopeDaoTest {
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
             DtnDatabase::class.java,
-        ).allowMainThreadQueries().build()
+        ).addMigrations(DtnDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
         envelopeDao = database.envelopeDao()
     }
 
@@ -116,6 +120,54 @@ class DtnEnvelopeDaoTest {
         assertEquals(2, candidates.size)
         assertEquals("r1", candidates[0].messageId)
         assertEquals("r2", candidates[1].messageId)
+    }
+
+    @Test
+    fun testFileBackedDatabaseRestartPersistence() {
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val dbName = "persist_${UUID.randomUUID()}.db"
+            val dbFile = context.getDatabasePath(dbName)
+            dbFile.parentFile?.mkdirs()
+
+            var db1: DtnDatabase? = null
+            var db2: DtnDatabase? = null
+            try {
+                // 1. Open file-backed database and insert envelope
+                db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
+                    .addMigrations(DtnDatabase.MIGRATION_1_2)
+                    .allowMainThreadQueries()
+                    .build()
+
+                val envelope = createSampleEnvelope("persist-msg-1", DtnPriority.CRITICAL, ttlExpiry = 120_000L).copy(
+                    encryptedPayload = ByteArray(16) { 0xAA.toByte() },
+                    deliveryState = DtnDeliveryState.QUEUED_OFFLINE,
+                )
+                db1.envelopeDao().insertEnvelope(envelope.toEntity())
+                db1.close()
+                db1 = null
+
+                // 2. Reopen database file
+                db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
+                    .addMigrations(DtnDatabase.MIGRATION_1_2)
+                    .allowMainThreadQueries()
+                    .build()
+
+                val retrieved = db2.envelopeDao().getEnvelopeById("persist-msg-1")
+                assertNotNull(retrieved)
+                assertEquals("persist-msg-1", retrieved?.messageId)
+                assertEquals(DtnPriority.CRITICAL.rawValue, retrieved?.priority)
+                assertEquals(120_000L, retrieved?.ttlExpiry)
+                assertEquals(DtnDeliveryState.QUEUED_OFFLINE.name, retrieved?.deliveryState)
+                assertArrayEquals(ByteArray(16) { 0xAA.toByte() }, retrieved?.encryptedPayload)
+            } finally {
+                db1?.close()
+                db2?.close()
+                if (dbFile.exists()) {
+                    dbFile.delete()
+                }
+            }
+        }
     }
 
     private fun createSampleEnvelope(
