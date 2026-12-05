@@ -12,8 +12,10 @@ import com.resqnet.app.security.integration.CoordinatorMeshIncomingSecurityPort
 import com.resqnet.app.security.replay.DefaultReplayDetector
 import com.resqnet.app.security.trust.DefaultSenderTrustEvaluator
 import com.resqnet.app.security.verification.SecurityVerificationCoordinator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
@@ -58,10 +60,16 @@ class DtnResqnetApplication : Application() {
     var secureDtnIngress: SecureDtnIngress? = null
         private set
 
+    @Volatile
     var isInitialized: Boolean = false
         private set
 
+    @Volatile
     var isStartupRecoveryComplete: Boolean = false
+        private set
+
+    @Volatile
+    internal var startupRecoveryJob: Job? = null
         private set
 
     internal var dtnInitializer: DtnInitializer = DtnInitializer()
@@ -85,11 +93,13 @@ class DtnResqnetApplication : Application() {
             isInitialized = true
 
             // 4. Execute startup recovery asynchronously on application scope (non-blocking main thread)
-            applicationScope.launch {
+            startupRecoveryJob = applicationScope.launch {
                 try {
                     val recovered = queueManager.initializeOnStartup()
                     isStartupRecoveryComplete = true
                     Log.i(TAG, "DTN startup recovery completed successfully: recovered $recovered transmitting messages.")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     isStartupRecoveryComplete = false
                     Log.e(TAG, "DTN startup recovery failed", e)

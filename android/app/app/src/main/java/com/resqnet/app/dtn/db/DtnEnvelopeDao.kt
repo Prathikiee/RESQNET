@@ -47,7 +47,8 @@ interface DtnEnvelopeDao {
     @Query(
         "UPDATE dtn_envelopes " +
             "SET delivery_state = 'TRANSMITTING', last_attempt_time = :lastAttemptTime, next_retry_time = NULL " +
-            "WHERE message_id = :messageId AND delivery_state = 'QUEUED_OFFLINE'",
+            "WHERE message_id = :messageId AND delivery_state = 'QUEUED_OFFLINE' " +
+            "AND ttl_expiry > :lastAttemptTime",
     )
     suspend fun claimEnvelopeForTransmission(
         messageId: String,

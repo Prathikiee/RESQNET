@@ -141,3 +141,13 @@ suspend fun coordinateMeshTransmission() {
 1. **Batching Limit:** `getPendingEnvelopesForTransmission` accepts a `limit` parameter. Currently set by caller (default 10 recommended for BLE MTU windows). *Coordination:* Confirm optimal batch size for BLE vs. Wi-Fi Direct MTU.
 2. **Gateway Discovery Signal:** How transport determines `reachedGateway` boolean in `onTransmissionSuccess`. *Assumption:* Transport inspects node metadata or packet destination headers during connection handshake.
 3. **Transport Callback Dispatch Thread:** All `DtnTransportBridge` methods are `suspend` functions implemented with Room coroutine DAOs and `withTransaction`. *Assumption:* Mesh transport invokes them from a coroutine scope (e.g., `Dispatchers.IO`), which is fully supported.
+
+---
+
+## 12. Verification Status & Next Milestone
+
+* **DTN Persistence Milestone (Verified):**
+  - **217/217** JVM/Robolectric unit tests passing (including `DtnQueueManager.enqueueOutboundEnvelope` atomic outbound enqueue, rollback, concurrency, capacity protection, and `DtnTransportBridge` lifecycle tests).
+  - **10/10** DTN-owned instrumented tests passing on physical **OPPO CPH2705 (Android 15 / API 35)** (`DtnPersistenceInstrumentedTest`), verifying Room SQLite persistence, outbound deduplication and original-envelope preservation across restart, TTL cleanup, interrupted-transmission recovery, priority-ordered `DtnTransportBridge` retrieval, retransmission prevention, and `v1 → v2` migration (`MIGRATION_1_2`) with zero DTN production-code changes during final verification.
+  - **Known Security Blocker:** The separate signed-ingress integration test (`duplicateRejectionAfterRestart_rejectsDuplicateOutboundAndIngressReplay`) remains blocked on `CPH2705` by Medha's Android Keystore Ed25519 issue (`KEY_PURPOSE_MISMATCH` in `AndroidKeystoreEd25519Backend` / `Ed25519PublicKeyCodec`).
+* **Next Milestone:** **DTN-to-SOS outbound integration** (`DtnSosSubmissionGateway`), pending cross-team agreement on gateway X25519 encryption key provisioning (`DEC-02`), canonical signed bytes and AAD (`DEC-03`), and wire serialization (`DEC-06`, `DEC-14`) — tracked in `docs/dtn-sos-integration-decisions.md`.

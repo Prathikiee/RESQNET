@@ -210,6 +210,115 @@ class SecureDtnIngressTest {
         assertTrue(caughtCancellation)
     }
 
+    @Test
+    fun testDuplicateIncomingEnvelopeIsRejectedAndNotStoredTwice() = runBlocking {
+        val messageId = "dup-ingress-1"
+        val payload = "Duplicate check payload".toByteArray()
+        val sigBytes = TinkEd25519Support.signRaw(keyPair.privateSeedBytes, keyPair.rawPublicKeyBytes, payload)
+        val signature = SignatureBytes(sigBytes)
+
+        val request = SecurityVerificationRequest(
+            senderPublicKey = senderPublicKey,
+            canonicalPayload = payload,
+            signature = signature,
+            claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            requestedOperation = SecurityOperation.SEND_SOS,
+            replayCheckRequest = ReplayCheckRequest(
+                messageId = messageId,
+                messageTimestampMillis = 9000L,
+                expirationTimeMillis = 50000L,
+            ),
+        )
+        val envelope = createSampleEnvelope(messageId, DtnPriority.CRITICAL, ttlExpiry = 50000L)
+
+        val first = ingress.processIncomingEnvelope(envelope, request)
+        assertTrue(first is DtnIngressResult.Enqueued)
+
+        val second = ingress.processIncomingEnvelope(envelope, request)
+        assertTrue(second is DtnIngressResult.Rejected)
+        val rejected = second as DtnIngressResult.Rejected
+        assertEquals(ReplayOutcome.REPLAY_DETECTED, rejected.decision.verificationOutcome.replayOutcome)
+        assertEquals(1, database.envelopeDao().countEnvelopes())
+        assertEquals(1, database.dedupDao().countRecords())
+    }
+
+    @Test
+    fun testDuplicateIncomingEnvelopeRejectedAcrossFileBackedRestart() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbName = "ingress_dup_${java.util.UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val messageId = "dup-restart-1"
+        val payload = "Restart duplicate check".toByteArray()
+        val sigBytes = TinkEd25519Support.signRaw(keyPair.privateSeedBytes, keyPair.rawPublicKeyBytes, payload)
+        val request = SecurityVerificationRequest(
+            senderPublicKey = senderPublicKey,
+            canonicalPayload = payload,
+            signature = SignatureBytes(sigBytes),
+            claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            requestedOperation = SecurityOperation.SEND_SOS,
+            replayCheckRequest = ReplayCheckRequest(
+                messageId = messageId,
+                messageTimestampMillis = 9000L,
+                expirationTimeMillis = 50000L,
+            ),
+        )
+        val envelope = createSampleEnvelope(messageId, DtnPriority.URGENT, ttlExpiry = 50000L)
+
+        var db1: DtnDatabase? = null
+        var db2: DtnDatabase? = null
+        try {
+            db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
+                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .allowMainThreadQueries()
+                .build()
+            val ingress1 = SecureDtnIngress(
+                db1,
+                CoordinatorMeshIncomingSecurityPort(
+                    SecurityVerificationCoordinator(
+                        signatureVerifier = TinkEd25519SignatureVerifier(),
+                        senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                        replayDetector = DefaultReplayDetector(
+                            RoomReplayRecordStore(db1, db1.dedupDao()),
+                            currentTimeMillis = { 10_000L },
+                        ),
+                    ),
+                ),
+            )
+            assertTrue(ingress1.processIncomingEnvelope(envelope, request) is DtnIngressResult.Enqueued)
+            db1.close()
+            db1 = null
+
+            db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
+                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .allowMainThreadQueries()
+                .build()
+            val ingress2 = SecureDtnIngress(
+                db2,
+                CoordinatorMeshIncomingSecurityPort(
+                    SecurityVerificationCoordinator(
+                        signatureVerifier = TinkEd25519SignatureVerifier(),
+                        senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                        replayDetector = DefaultReplayDetector(
+                            RoomReplayRecordStore(db2, db2.dedupDao()),
+                            currentTimeMillis = { 12_000L },
+                        ),
+                    ),
+                ),
+            )
+            val afterRestart = ingress2.processIncomingEnvelope(envelope, request)
+            assertTrue(afterRestart is DtnIngressResult.Rejected)
+            assertEquals(1, db2.envelopeDao().countEnvelopes())
+        } finally {
+            db1?.close()
+            db2?.close()
+            if (dbFile.exists()) {
+                dbFile.delete()
+            }
+        }
+    }
+
     private fun createSampleEnvelope(
         messageId: String,
         priority: DtnPriority,
