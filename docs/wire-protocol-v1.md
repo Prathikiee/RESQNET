@@ -401,6 +401,12 @@ Target radio interfaces: Bluetooth Low Energy (BLE) and Wi-Fi Direct.
   - **Wi-Fi Direct Discovery:** Wi-Fi P2P Service Discovery for high-bandwidth peer detection.
 - `[OPEN - Prathik]`: Peer identity on the wire. Must avoid exposing static MAC addresses, hardware serials, or persistent identifiers to prevent physical tracking of survivors.
   *Approval Criterion:* Prathik's privacy-preserving peer identification proposal (e.g., rotating ephemeral tokens or public key hashes).
+- **BLE Discovery:**
+  - Standard BLE Advertising using a dedicated RESQNET Service UUID.
+  - Proposed RESQNET BLE Service UUID:
+    `df0ee6ce-493b-4e02-adb3-ef15ba88282a`
+  - Status: Proposed by Prathik; pending team review.
+  - Advertisements must expose no static device identifiers.
 
 ### 6.2 Packet Framing Protocol `[PROPOSED SPECIFICATION]`
 To bridge the gap between BLE MTU limits and Wi-Fi Direct streaming sockets, the transport layer employs a standardized framing header:
