@@ -296,11 +296,14 @@ aad_bytes (DEC-03-AAD-V1) =
 
 > [!WARNING]
 > **Status `[IMPLEMENTED — MEDHA PROVISIONAL]`:**
-> The `DEC-03-SIG-V1` and `DEC-03-AAD-V1` layouts (`Dec03CanonicalCodec`) and binary `DEC-06` codec (`Dec06BinaryWireEnvelopeCodec` `"RQW1"`) are implemented and integrated across `OutboundSosSecuritySealer`, `DtnSecureSosSubmissionGateway`, `InboundEnvelopeValidator`, `CoordinatorGatewayDecryptionPort`, and Room v3 DTN persistence as `IMPLEMENTED — MEDHA PROVISIONAL`, remaining `OPEN` pending formal team ratification.
+> The `DEC-03-SIG-V1` (`"RESQNET-SIG-V1"`) and `DEC-03-AAD-V1` (`"RESQNET-AAD-V1"`) layouts (`Dec03CanonicalCodec`), binary `DEC-06` codec (`Dec06BinaryWireEnvelopeCodec` `"RQW1"`), and RFC 9180 HPKE DEK key-encapsulation context binding (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`, `NO_PREFIX`, context info `"RESQNET-SOS-HPKE-V1"`) are implemented and integrated across `OutboundSosSecuritySealer`, `DtnSecureSosSubmissionGateway`, `InboundEnvelopeValidator`, `CoordinatorGatewayDecryptionPort.verifyAndDecryptDec03`, `DtnEnvelopeGatewayMapper`, and Room v3 DTN persistence as `IMPLEMENTED — MEDHA PROVISIONAL`, remaining `OPEN` pending formal team ratification.
 
 ### 4.4 Key Distribution, Trust Policy, and Revocation
 `[ESTABLISHED REQUIREMENT]` How sender public keys are authenticated and how encryption keys reach authorized gateways are unresolved design decisions (`security-design.md:21-22`).
 > [!WARNING]
+> **Provisional Provisioning Boundary (`[IMPLEMENTED — MEDHA PROVISIONAL]` / `[EXTERNAL CREDENTIAL REQUIRED]`):**
+> Citizen-side recipient public keys (`keyId`, 32-byte X25519 public key, provisioning origin, key epoch, validity window) are persisted atomically in backup-excluded `filesDir/resqnet_trust/recipient_keys.bin` (`"RQRP"` v1 with trailing SHA-256 digest via `FileProvisionedRecipientKeyStore`, wired into `DtnInitializer.createEncryptionKeyProvider()`). Keys are imported exclusively through `AuthoritySignedGatewayKeyImporter` (`"RESQNET-GWKEY-V1"` Ed25519-signed bundle verified against `OfflineAuthorityTrustAnchorProvider`). Unprovisioned devices fail closed with `KEY_NOT_FOUND` (`SosSubmissionResult.Failed`) until an agency-signed enrollment bundle is provisioned externally.
+>
 > **Open Trust Model Questions `[OPEN - Medha]`:**
 > 1. **Sender Public Key Authentication & Trust Policy:** How does a receiving peer, gateway, or backend verify that `sender_identity` belongs to an authorized node rather than an arbitrary attacker generating valid keypairs?
 >    - *Candidate A:* Pre-provisioned device authorization certificates signed by an emergency agency CA.

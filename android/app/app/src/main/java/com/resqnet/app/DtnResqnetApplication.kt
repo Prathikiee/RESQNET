@@ -21,7 +21,9 @@ import com.resqnet.app.mesh.ingress.InboundEnvelopeValidator
 import com.resqnet.app.mesh.ingress.MeshToDtnIngressBridge
 import com.resqnet.app.mesh.ingress.TransportFrameReassembler
 import com.resqnet.app.mesh.wifidirect.WifiDirectNodeHost
+import com.resqnet.app.security.config.AuthoritySignedGatewayKeyImporter
 import com.resqnet.app.security.config.BleMeshEndpointConfig
+import com.resqnet.app.security.config.FileProvisionedRecipientKeyStore
 import com.resqnet.app.security.crypto.SecureRandomDekGenerator
 import com.resqnet.app.security.crypto.TinkAesGcmPayloadCipher
 import com.resqnet.app.security.crypto.TinkEd25519SignatureVerifier
@@ -134,7 +136,19 @@ open class DtnInitializer {
         )
     }
 
+    open fun createProvisionedRecipientKeyStore(context: Context): FileProvisionedRecipientKeyStore? {
+        if (context is android.content.ContextWrapper && context.baseContext == null) {
+            return null
+        }
+        return FileProvisionedRecipientKeyStore(
+            trustDirectory = File(context.filesDir, TRUST_DIRECTORY_NAME),
+        )
+    }
+
     open fun createEncryptionKeyProvider(): EncryptionKeyProvider = UnprovisionedEncryptionKeyProvider()
+
+    open fun createEncryptionKeyProvider(context: Context): EncryptionKeyProvider =
+        createProvisionedRecipientKeyStore(context) ?: createEncryptionKeyProvider()
 
     open fun createSosSubmissionGateway(
         context: Context,
@@ -150,7 +164,7 @@ open class DtnInitializer {
         val sealer = OutboundSosSecuritySealer(
             signingKeyManager = signingProvider,
             messageSigner = signingProvider,
-            encryptionKeyProvider = createEncryptionKeyProvider(),
+            encryptionKeyProvider = createEncryptionKeyProvider(appContext),
             dekGenerator = SecureRandomDekGenerator(),
             payloadCipher = TinkAesGcmPayloadCipher(),
             hpkeDekCipher = TinkHpkeDekCipher(hpkeSessionProvider),
@@ -235,6 +249,12 @@ class DtnResqnetApplication : Application() {
     var verificationCoordinator: SecurityVerificationCoordinator? = null
         private set
 
+    var provisionedRecipientKeyStore: FileProvisionedRecipientKeyStore? = null
+        private set
+
+    var gatewayKeyImporter: AuthoritySignedGatewayKeyImporter? = null
+        private set
+
     @Volatile
     var isInitialized: Boolean = false
         private set
@@ -271,7 +291,15 @@ class DtnResqnetApplication : Application() {
             val ingress = dtnInitializer.createIngress(db, coordinator)
             val ingressBridge = dtnInitializer.createMeshIngressBridge(ingress)
 
-            // 5. Initialize outbound secure SOS-to-DTN submission gateway and mesh coordinator
+            // 5. Initialize persistent DEC-02 recipient key provisioning & outbound SOS gateway
+            val recipientStore = dtnInitializer.createProvisionedRecipientKeyStore(this)
+            val importer = recipientStore?.let { store ->
+                AuthoritySignedGatewayKeyImporter(
+                    trustAnchorProvider = trustAnchorProvider,
+                    signatureVerifier = TinkEd25519SignatureVerifier(),
+                    recipientKeyStore = store,
+                )
+            }
             val rawOutboundGateway = dtnInitializer.createSosSubmissionGateway(this, queueManager)
             val coordinatorHost = dtnInitializer.createMeshTransportCoordinator(
                 context = this,
@@ -296,6 +324,8 @@ class DtnResqnetApplication : Application() {
             authorityTrustAnchorProvider = trustAnchorProvider
             offlineRevocationStore = revocationStore
             verificationCoordinator = coordinator
+            provisionedRecipientKeyStore = recipientStore
+            gatewayKeyImporter = importer
             secureDtnIngress = ingress
             meshToDtnIngressBridge = ingressBridge
             meshTransportCoordinator = coordinatorHost
@@ -324,6 +354,8 @@ class DtnResqnetApplication : Application() {
             authorityTrustAnchorProvider = null
             offlineRevocationStore = null
             verificationCoordinator = null
+            provisionedRecipientKeyStore = null
+            gatewayKeyImporter = null
             secureDtnIngress = null
             meshToDtnIngressBridge = null
             meshTransportCoordinator = null
