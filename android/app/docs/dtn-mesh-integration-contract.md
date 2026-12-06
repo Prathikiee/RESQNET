@@ -106,41 +106,29 @@ To transmit messages to a connected peer:
 
 ---
 
-## 10. Expected Integration Sequence and Pseudocode for the Mesh Team
+## 10. Implemented Mesh-to-DTN Integration Architecture
 
-```kotlin
-// Obtained from DtnResqnetApplication.dtnQueueManager
-val transportBridge: DtnTransportBridge = (application as DtnResqnetApplication).dtnQueueManager!!
+The mesh transport integration is implemented across `com.resqnet.app.mesh` and wired in `DtnResqnetApplication`:
 
-// When a peer connects and radio link is available:
-suspend fun coordinateMeshTransmission() {
-    val pendingMessages = transportBridge.getPendingEnvelopesForTransmission(limit = 10)
-    for (envelope in pendingMessages) {
-        val claimed = transportBridge.onTransmissionStarted(envelope.messageId)
-        if (!claimed) continue // Already transmitting elsewhere
-
-        try {
-            val sentSuccessfully = transmitOverBleOrWifiDirect(envelope)
-            if (sentSuccessfully) {
-                val reachedGateway = checkIsGatewayNode()
-                transportBridge.onTransmissionSuccess(envelope.messageId, reachedGateway)
-            } else {
-                transportBridge.onTransmissionFailed(envelope.messageId)
-            }
-        } catch (e: Exception) {
-            transportBridge.onTransmissionFailed(envelope.messageId)
-        }
-    }
-}
-```
+- **Protocol Configuration (`MeshProtocolConfig`):**
+  - Preserves BLE Service UUID `df0ee6ce-493b-4e02-adb3-ef15ba88282a` and pairs provisional GATT incoming Characteristic UUID `df0ee6ce-493b-4e02-adb3-ef15ba88282b` (`BLE_MAX_WRITE_CHUNK_BYTES = 512`, `DEFAULT_FRAME_REASSEMBLY_CONFIG` max envelope `16,384` bytes, max `512` chunks, `30s` session timeout).
+  - Configures provisional Wi-Fi Direct DNS-SD (`_resqnet._tcp`, default port `48951`, TCP frame size `1,400` bytes).
+- **BLE Transport (`BleMeshNodeHost`, `BleAdvertiser`, `BleScanner`, `BleGattIncomingReceiver`, `BleGattOutgoingSender`):**
+  - `BleGattOutgoingSender` queries `DtnTransportBridge.getPendingEnvelopesForTransmission`, opens a single `BluetoothGatt` session per peer flush, negotiates ATT MTU (`requestMtu(517)` with fallback down to `23`), chunks `rawEnvelopeBytes` via `TransportFrameChunker`, executes up to `3` hop-level retries for transient GATT busy states, and calls `onTransmissionSuccess(..., reachedGateway)` or `NonCancellable` `onTransmissionFailed(...)`.
+  - On link drop (`CONNECTION_LOST` / `TIMED_OUT`), remaining unclaimed envelopes are left untouched in `QUEUED_OFFLINE` without retry penalties.
+  - `BleMeshNodeHost` tracks bounded peer sessions with cooldown/backoff, rolls back partial starts (including async failures), cancels active transfers on `stop()`, and monitors `BluetoothAdapter.ACTION_STATE_CHANGED`.
+- **Wi-Fi Direct Transport (`WifiDirectNodeHost`, `WifiDirectDiscoveryManager`, `WifiDirectConnectionManager`, `WifiDirectSocketReceiver`, `WifiDirectSocketSender`):**
+  - Discovers RESQNET `_resqnet._tcp` services, negotiates Group Owner / Client links, exchanges `PEER_HELLO` listen ports for bidirectional GO ↔ Client sync, streams length-bounded `0x5251` frames over TCP, awaits explicit `ACK_ENQUEUED` / `ACK_REJECTED` / `ACK_FAILED` before updating `DtnTransportBridge`, and clears partial fragments in `TransportFrameReassembler` on socket disconnect.
+- **Unified Coordinator (`MeshTransportCoordinator`):**
+  - Coordinates `BleMeshNodeHost` and `WifiDirectNodeHost` independently, awaits `DtnResqnetApplication.startupRecoveryJob` before initial outbound flushes, and triggers cross-transport sync when new outbound SOS bundles or verified inbound relay bundles are queued.
 
 ---
 
 ## 11. Unresolved Decisions or Assumptions (Proposed / Coordination Required)
 
-1. **Batching Limit:** `getPendingEnvelopesForTransmission` accepts a `limit` parameter. Currently set by caller (default 10 recommended for BLE MTU windows). *Coordination:* Confirm optimal batch size for BLE vs. Wi-Fi Direct MTU.
-2. **Gateway Discovery Signal:** How transport determines `reachedGateway` boolean in `onTransmissionSuccess`. *Assumption:* Transport inspects node metadata or packet destination headers during connection handshake.
-3. **Transport Callback Dispatch Thread:** All `DtnTransportBridge` methods are `suspend` functions implemented with Room coroutine DAOs and `withTransaction`. *Assumption:* Mesh transport invokes them from a coroutine scope (e.g., `Dispatchers.IO`), which is fully supported.
+1. **Batching Limit (`DEC-07`):** Default `10` envelopes per BLE flush (`BleGattOutgoingSender.DEFAULT_MAX_BATCH_COUNT`) and `20` per Wi-Fi Direct flush (`WifiDirectSocketSender.DEFAULT_MAX_BATCH_COUNT`). Optimal physical batch size awaits hardware benchmarking.
+2. **Gateway Discovery Signal (`DEC-12` / `DEC-13`):** Both BLE and Wi-Fi Direct default `reachedGateway = false` (`FORWARDED_TO_PEER`) so messages are never falsely marked `DELIVERED_TO_GATEWAY` without explicit authenticated gateway confirmation.
+3. **Transport Callback Dispatch Thread:** All `DtnTransportBridge` and `MeshToDtnIngressBridge` operations run asynchronously off the main/Binder thread (`Dispatchers.IO`).
 
 ---
 
@@ -150,4 +138,6 @@ suspend fun coordinateMeshTransmission() {
   - **217/217** JVM/Robolectric unit tests passing (including `DtnQueueManager.enqueueOutboundEnvelope` atomic outbound enqueue, rollback, concurrency, capacity protection, and `DtnTransportBridge` lifecycle tests).
   - **10/10** DTN-owned instrumented tests passing on physical **OPPO CPH2705 (Android 15 / API 35)** (`DtnPersistenceInstrumentedTest`), verifying Room SQLite persistence, outbound deduplication and original-envelope preservation across restart, TTL cleanup, interrupted-transmission recovery, priority-ordered `DtnTransportBridge` retrieval, retransmission prevention, and `v1 → v2` migration (`MIGRATION_1_2`) with zero DTN production-code changes during final verification.
   - **Known Security Blocker:** The separate signed-ingress integration test (`duplicateRejectionAfterRestart_rejectsDuplicateOutboundAndIngressReplay`) remains blocked on `CPH2705` by Medha's Android Keystore Ed25519 issue (`KEY_PURPOSE_MISMATCH` in `AndroidKeystoreEd25519Backend` / `Ed25519PublicKeyCodec`).
-* **Next Milestone:** **DTN-to-SOS outbound integration** (`DtnSosSubmissionGateway`), pending cross-team agreement on gateway X25519 encryption key provisioning (`DEC-02`), canonical signed bytes and AAD (`DEC-03`), and wire serialization (`DEC-06`, `DEC-14`) — tracked in `docs/dtn-sos-integration-decisions.md`.
+* **Mesh & Network Software Completion (Unit/Robolectric + Loopback TCP Verified):**
+  - All BLE (permissions, adapter, advertiser, scanner, GATT server/client MTU/chunking/rollback, `BleMeshNodeHost`), framing (`TransportFrameChunker`/`Reassembler`), `DEC-06` codec, `MeshTransportCoordinator`, and Wi-Fi Direct (permissions, adapter, DNS-SD discovery, connection manager, real loopback TCP socket transfer, `WifiDirectNodeHost`) software components are implemented, integrated with `DtnResqnetApplication`, and verified under JVM/Robolectric unit tests.
+  - Physical radio interoperability, real ATT MTU negotiation, Wi-Fi Direct P2P group formation, and RF throughput benchmarks across inventory devices remain for physical-device testing (`docs/mesh-transport-design.md`).

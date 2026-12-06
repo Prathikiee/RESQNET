@@ -3,16 +3,24 @@ package com.resqnet.app
 import android.app.Application
 import android.content.Context
 import android.util.Log
+import com.resqnet.app.domain.sos.SosDraft
 import com.resqnet.app.domain.sos.SosSubmissionGateway
+import com.resqnet.app.domain.sos.SosSubmissionResult
 import com.resqnet.app.dtn.db.DtnDatabase
 import com.resqnet.app.dtn.db.DtnDatabaseProvider
 import com.resqnet.app.dtn.ingress.SecureDtnIngress
 import com.resqnet.app.dtn.queue.DtnQueueManager
 import com.resqnet.app.dtn.security.RoomReplayRecordStore
 import com.resqnet.app.mesh.BleMeshNodeHost
+import com.resqnet.app.mesh.MeshTransportCoordinator
+import com.resqnet.app.mesh.permissions.MeshPermissionPolicy
+import com.resqnet.app.mesh.config.MeshProtocolConfig
+import com.resqnet.app.mesh.config.WifiDirectEndpointConfig
 import com.resqnet.app.mesh.ingress.Dec06BinaryWireEnvelopeCodec
 import com.resqnet.app.mesh.ingress.InboundEnvelopeValidator
 import com.resqnet.app.mesh.ingress.MeshToDtnIngressBridge
+import com.resqnet.app.mesh.ingress.TransportFrameReassembler
+import com.resqnet.app.mesh.wifidirect.WifiDirectNodeHost
 import com.resqnet.app.security.config.BleMeshEndpointConfig
 import com.resqnet.app.security.crypto.SecureRandomDekGenerator
 import com.resqnet.app.security.crypto.TinkAesGcmPayloadCipher
@@ -115,10 +123,14 @@ open class DtnInitializer {
     }
 
     open fun createMeshIngressBridge(ingress: SecureDtnIngress): MeshToDtnIngressBridge {
+        val reassemblyConfig = MeshProtocolConfig.DEFAULT_FRAME_REASSEMBLY_CONFIG
         return MeshToDtnIngressBridge(
             secureDtnIngress = ingress,
-            wireEnvelopeParser = Dec06BinaryWireEnvelopeCodec(),
-            validator = InboundEnvelopeValidator(),
+            wireEnvelopeParser = Dec06BinaryWireEnvelopeCodec(
+                maxEnvelopeBytes = reassemblyConfig.maxEnvelopeBytes,
+            ),
+            frameReassembler = TransportFrameReassembler(config = reassemblyConfig),
+            validator = InboundEnvelopeValidator(maxEnvelopeBytes = reassemblyConfig.maxEnvelopeBytes),
         )
     }
 
@@ -150,6 +162,43 @@ open class DtnInitializer {
         )
     }
 
+    open fun createMeshTransportCoordinator(
+        context: Context,
+        ingressBridge: MeshToDtnIngressBridge,
+        queueManager: DtnQueueManager,
+        applicationScope: CoroutineScope,
+        awaitStartupRecovery: suspend () -> Unit,
+    ): MeshTransportCoordinator? {
+        if (context is android.content.ContextWrapper && context.baseContext == null) {
+            return null
+        }
+        if (context.applicationContext == null) {
+            return null
+        }
+        val bleHost = BleMeshNodeHost(
+            context = context,
+            config = MeshProtocolConfig.defaultBleEndpointConfig(),
+            ingressBridge = ingressBridge,
+            coroutineScope = applicationScope,
+            dtnTransportBridge = queueManager,
+        )
+        val wifiDirectHost = WifiDirectNodeHost(
+            context = context,
+            config = MeshProtocolConfig.defaultWifiDirectConfig(),
+            ingressBridge = ingressBridge,
+            coroutineScope = applicationScope,
+            dtnTransportBridge = queueManager,
+        )
+        return MeshTransportCoordinator(
+            bleHost = bleHost,
+            wifiDirectHost = wifiDirectHost,
+            coroutineScope = applicationScope,
+            awaitStartupRecovery = awaitStartupRecovery,
+            safeLogger = { msg -> Log.i("DtnResqnetApplication", msg) },
+            permissionPolicy = MeshPermissionPolicy(context),
+        )
+    }
+
     companion object {
         const val TRUST_DIRECTORY_NAME: String = "resqnet_trust"
     }
@@ -169,6 +218,9 @@ class DtnResqnetApplication : Application() {
         private set
 
     var meshToDtnIngressBridge: MeshToDtnIngressBridge? = null
+        private set
+
+    var meshTransportCoordinator: MeshTransportCoordinator? = null
         private set
 
     var sosSubmissionGateway: SosSubmissionGateway? = null
@@ -219,8 +271,24 @@ class DtnResqnetApplication : Application() {
             val ingress = dtnInitializer.createIngress(db, coordinator)
             val ingressBridge = dtnInitializer.createMeshIngressBridge(ingress)
 
-            // 5. Initialize outbound secure SOS-to-DTN submission gateway
-            val outboundGateway = dtnInitializer.createSosSubmissionGateway(this, queueManager)
+            // 5. Initialize outbound secure SOS-to-DTN submission gateway and mesh coordinator
+            val rawOutboundGateway = dtnInitializer.createSosSubmissionGateway(this, queueManager)
+            val coordinatorHost = dtnInitializer.createMeshTransportCoordinator(
+                context = this,
+                ingressBridge = ingressBridge,
+                queueManager = queueManager,
+                applicationScope = applicationScope,
+                awaitStartupRecovery = { startupRecoveryJob?.join() },
+            )
+            val outboundGateway = object : SosSubmissionGateway {
+                override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                    val result = rawOutboundGateway.submit(draft)
+                    if (result is SosSubmissionResult.QueuedOffline) {
+                        coordinatorHost?.triggerOutboundSync(forceResetCooldown = true)
+                    }
+                    return result
+                }
+            }
 
             // Commit all components atomically once fully constructed (preventing partial initialization state)
             database = db
@@ -230,6 +298,7 @@ class DtnResqnetApplication : Application() {
             verificationCoordinator = coordinator
             secureDtnIngress = ingress
             meshToDtnIngressBridge = ingressBridge
+            meshTransportCoordinator = coordinatorHost
             sosSubmissionGateway = outboundGateway
             isInitialized = true
 
@@ -239,6 +308,7 @@ class DtnResqnetApplication : Application() {
                     val recovered = queueManager.initializeOnStartup()
                     isStartupRecoveryComplete = true
                     Log.i(TAG, "DTN startup recovery completed successfully: recovered $recovered transmitting messages.")
+                    coordinatorHost?.triggerOutboundSync(forceResetCooldown = false)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -256,6 +326,7 @@ class DtnResqnetApplication : Application() {
             verificationCoordinator = null
             secureDtnIngress = null
             meshToDtnIngressBridge = null
+            meshTransportCoordinator = null
             sosSubmissionGateway = null
             Log.e(TAG, "Failed to initialize DTN components in DtnResqnetApplication. Components marked uninitialized.", e)
         }
@@ -267,10 +338,10 @@ class DtnResqnetApplication : Application() {
      * [BleMeshEndpointConfig] are supplied.
      */
     fun createBleMeshNodeHost(
-        config: BleMeshEndpointConfig,
+        config: BleMeshEndpointConfig = MeshProtocolConfig.defaultBleEndpointConfig(),
         coroutineScope: CoroutineScope = applicationScope,
     ): BleMeshNodeHost? {
-        val bridge = meshToDtnIngressBridge ?: return null
+        val bridge = resolveIngressBridgeForReassembly(config.frameReassemblyConfig) ?: return null
         val queueManager = dtnQueueManager ?: return null
         return BleMeshNodeHost(
             context = this,
@@ -278,6 +349,43 @@ class DtnResqnetApplication : Application() {
             ingressBridge = bridge,
             coroutineScope = coroutineScope,
             dtnTransportBridge = queueManager,
+        )
+    }
+
+    /**
+     * Creates a lifecycle-managed [WifiDirectNodeHost] bound to the application's live
+     * [meshToDtnIngressBridge] and [dtnQueueManager].
+     */
+    fun createWifiDirectNodeHost(
+        config: WifiDirectEndpointConfig = MeshProtocolConfig.defaultWifiDirectConfig(),
+        coroutineScope: CoroutineScope = applicationScope,
+    ): WifiDirectNodeHost? {
+        val bridge = resolveIngressBridgeForReassembly(config.frameReassemblyConfig) ?: return null
+        val queueManager = dtnQueueManager ?: return null
+        return WifiDirectNodeHost(
+            context = this,
+            config = config,
+            ingressBridge = bridge,
+            coroutineScope = coroutineScope,
+            dtnTransportBridge = queueManager,
+        )
+    }
+
+    private fun resolveIngressBridgeForReassembly(
+        reassemblyConfig: com.resqnet.app.mesh.ingress.FrameReassemblyConfig,
+    ): MeshToDtnIngressBridge? {
+        val defaultBridge = meshToDtnIngressBridge ?: return null
+        if (reassemblyConfig == MeshProtocolConfig.DEFAULT_FRAME_REASSEMBLY_CONFIG) {
+            return defaultBridge
+        }
+        val ingress = secureDtnIngress ?: return null
+        return MeshToDtnIngressBridge(
+            secureDtnIngress = ingress,
+            wireEnvelopeParser = Dec06BinaryWireEnvelopeCodec(
+                maxEnvelopeBytes = reassemblyConfig.maxEnvelopeBytes,
+            ),
+            frameReassembler = TransportFrameReassembler(config = reassemblyConfig),
+            validator = InboundEnvelopeValidator(maxEnvelopeBytes = reassemblyConfig.maxEnvelopeBytes),
         )
     }
 

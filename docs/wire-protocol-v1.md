@@ -417,20 +417,20 @@ Target radio interfaces: Bluetooth Low Energy (BLE) and Wi-Fi Direct.
 
 ### 6.1 Peer Discovery and Privacy-Preserving Identity
 - `[ESTABLISHED REQUIREMENT]` Devices communicate peer-to-peer without cellular infrastructure.
-- `[PROPOSED SPECIFICATION]`
-  - **BLE Discovery:** Standard BLE Advertising using a dedicated RESQNET Service UUID.
-  - **Wi-Fi Direct Discovery:** Wi-Fi P2P Service Discovery for high-bandwidth peer detection.
-- `[OPEN - Prathik]`: Peer identity on the wire. Must avoid exposing static MAC addresses, hardware serials, or persistent identifiers to prevent physical tracking of survivors.
-  *Approval Criterion:* Prathik's privacy-preserving peer identification proposal (e.g., rotating ephemeral tokens or public key hashes).
-- **BLE Discovery:**
-  - Standard BLE Advertising using a dedicated RESQNET Service UUID.
-  - Proposed RESQNET BLE Service UUID:
-    `df0ee6ce-493b-4e02-adb3-ef15ba88282a`
-  - Status: Proposed by Prathik; pending team review.
-  - Advertisements must expose no static device identifiers.
+- **BLE Discovery & GATT Endpoints (`MeshProtocolConfig`, `IMPLEMENTED — PRATHIK PROVISIONAL`):**
+  - **BLE Advertising & Scanning:** `BleAdvertiser` advertises only the RESQNET Service UUID (`setIncludeDeviceName(false)`, `setIncludeTxPowerLevel(false)`); `BleScanner` filters strictly on that Service UUID.
+  - **RESQNET BLE Service UUID (preserved):** `df0ee6ce-493b-4e02-adb3-ef15ba88282a`
+  - **Provisional BLE GATT Incoming Characteristic UUID (`PROVISIONAL — PENDING TEAM REVIEW`):** `df0ee6ce-493b-4e02-adb3-ef15ba88282b` (`PROPERTY_WRITE | PROPERTY_WRITE_NO_RESPONSE`, `PERMISSION_WRITE`), matching the UUID paired with the service UUID in `BleGattIncomingReceiverTest` and configured centrally in `MeshProtocolConfig.defaultBleEndpointConfig()`.
+- **Wi-Fi Direct Discovery & Socket Endpoints (`MeshProtocolConfig`, `IMPLEMENTED — PRATHIK PROVISIONAL`):**
+  - **Wi-Fi P2P DNS-SD Service Type:** `_resqnet._tcp` (instance `"resqnet"`, TXT records `"v=1"`, `"proto=RQW1"`, `"port=<boundPort>"`).
+  - **Provisional TCP Listen Port:** `48951` (`WifiDirectEndpointConfig.listenPort`, supporting `0` for dynamic/test port binding).
+  - **Bidirectional Group Owner ↔ Client Exchange:** Connecting clients send `RECORD_PEER_HELLO(listenPort)` over TCP so a Wi-Fi Direct Group Owner resolves the client's reachable socket address and flushes queued DTN envelopes in both directions.
+- **Privacy-Preserving Peer Identity (`DEC-08`, `IMPLEMENTED — PRATHIK PROVISIONAL`):**
+  - Static hardware MAC addresses, device names, and hardware serials are never broadcast in BLE advertisements or Wi-Fi Direct DNS-SD payloads and are never exposed on `BlePeer`, `WifiDirectPeer`, or logs.
+  - Both `BleScanner` / `BleGattIncomingReceiver` and `WifiDirectDiscoveryManager` / `WifiDirectSocketReceiver` map platform addresses strictly internally to ephemeral UUID session identifiers rotated per session.
 
-### 6.2 Packet Framing Protocol `[PROPOSED SPECIFICATION]`
-To bridge the gap between BLE MTU limits and Wi-Fi Direct streaming sockets, the transport layer employs a standardized framing header:
+### 6.2 Packet Framing Protocol `[IMPLEMENTED — PROVISIONAL]`
+To bridge the gap between constrained BLE ATT MTUs and Wi-Fi Direct TCP streaming sockets, both transports share the standardized 10-byte `TransportFrameHeader` (`TransportFrameChunker` / `TransportFrameReassembler`):
 
 ```
 +--------------------------------------------------------------------------------+
@@ -439,22 +439,23 @@ To bridge the gap between BLE MTU limits and Wi-Fi Direct streaming sockets, the
 +--------------------------------------------------------------------------------+
 ```
 - **Magic Bytes:** `0x52 0x51` (`"RQ"`).
-- **Total Length:** Full envelope length in bytes.
-- **Chunk Index & Total Chunks:** Supports hop-level fragmentation and reassembly over constrained BLE MTUs.
+- **Total Length:** Full `DEC-06` (`RQW1`) envelope length in bytes (`1..maxEnvelopeBytes`).
+- **Chunk Index & Total Chunks:** Supports hop-level fragmentation, out-of-order arrival, idempotent duplicate chunk retry, and immediate partial-buffer discard on conflict, disconnect, or timeout.
+- **Wi-Fi Direct TCP Record Envelope (`WifiDirectWireFraming`, `IMPLEMENTED — PROVISIONAL`):** Wraps each `0x5251` frame in `[recordType: 1B][frameLength: 4B BE][frameBytes]` (`0x01 = DATA_FRAME`, `0x02 = PEER_HELLO`, `0x03 = END_OF_BATCH`) with explicit per-frame receiver status responses (`0x10 = ACK_AWAITING_MORE`, `0x11 = ACK_ENQUEUED`, `0x12 = ACK_REJECTED`, `0x13 = ACK_FAILED`).
 
-### 6.3 Maximum Packet Size
-> [!WARNING]
-> **Open Transport Constraint `[OPEN - Prathik]`:**
-> The team has **not agreed** on a Maximum Transmission Unit (MTU) or maximum envelope size.
-> - BLE GATT effective MTU ranges from 23 to 512 bytes depending on hardware and Android negotiation.
-> - Wi-Fi Direct supports standard 1500-byte MTUs or TCP streaming sockets.
-> **Approval Criterion:* Prathik to benchmark physical BLE MTU throughput and Wi-Fi Direct socket transfers on inventory devices (`device-inventory.md`) and propose an empirical maximum packet size.
+### 6.3 Maximum Packet Size and Dynamic MTU Handling `[IMPLEMENTED — PROVISIONAL / REQUIRES PHYSICAL VALIDATION]`
+- **Bounded Reassembly Defaults (`FrameReassemblyConfig`):** `maxEnvelopeBytes = 16,384` (16 KiB), `maxChunksPerMessage = 512`, `maxConcurrentSessions = 16`, `sessionTimeoutMillis = 30,000` ms.
+- **BLE ATT MTU Negotiation (`BleGattOutgoingSender` / `TransportFrameChunker.maxFrameBytesForAttMtu`):**
+  - `AndroidBleGattClientController` negotiates `requestMtu(517)` on connect (with bounded 2.5s fallback to `23`-byte minimum ATT MTU).
+  - Effective frame size is clamped to `min(maxWriteChunkBytes = 512, negotiatedMtu - 3)`, guaranteeing compatibility across 23B (`20`B frame), 185B (`182`B frame), 247B (`244`B frame), and 517B (`512`B frame) ATT MTUs without BLE prepared-write fragmentation.
+- **Wi-Fi Direct Frame Size (`WifiDirectEndpointConfig`):** Provisional `1,400`-byte bounded transport frame size (`WIFI_DIRECT_MAX_FRAME_BYTES`).
+- **Pending Physical Validation:** Empirical BLE MTU negotiation stability and throughput benchmarks across inventory devices D1–D4 (`device-inventory.md`) remain to be measured on hardware.
 
 ### 6.4 Send/Receive Outcomes and Responsibility Boundary
 - **Outcomes:** `SEND_SUCCESS`, `SEND_TIMEOUT`, `CONNECTION_LOST`, `PEER_REJECTED`.
-- **Boundary Separation:**
-  - **Transport Layer Responsibility:** Immediate hop-level chunk retransmission within an active radio connection (up to 3 chunk retries).
-  - **DTN Layer Responsibility:** Persistent store-carry-forward, managing retransmissions across prolonged disconnection intervals lasting minutes or hours.
+- **Boundary Separation (`IMPLEMENTED`):**
+  - **Transport Layer Responsibility:** Bounded hop-level transient chunk retries within an active BLE GATT session (`DEFAULT_MAX_CHUNK_RETRIES = 3` for GATT busy states), explicit receiver verification ACKs before reporting success, and immediate abort of remaining unclaimed envelopes on link loss (`CONNECTION_LOST` / `TIMED_OUT`) so unclaimed messages incur zero retry backoff.
+  - **DTN Layer Responsibility:** `DtnTransportBridge` atomic `TRANSMITTING` claims, `NonCancellable` rollback via `onTransmissionFailed` on transport failure/rejection/cancellation, exponential retry backoff, and `initializeOnStartup()` crash recovery. Transport never sets `reachedGateway = true` unless explicitly authenticated.
 
 ---
 
@@ -726,9 +727,9 @@ The following unresolved technical decisions must be reviewed and decided by the
 | **DEC-03** | Security / Framing | What is the exact deterministic canonical byte layout and field sequence covered by the Ed25519 signature and AES-256-GCM AAD? (`security-design.md:23`) | **Proposed (`PROPOSED — PENDING TEAM REVIEW`):** Wire-encoding-independent deterministic Big-Endian binary specification (`Dec03CanonicalCodec`) with domain tags `"RESQNET-SIG-V1"` and `"RESQNET-AAD-V1"`, explicit width/length prefixes, strict UTF-8 identifiers, `0x00`/`0x01` optional presence markers, immutable header fields (including `ttl_expiry`, `coarse_category`, `location_flag`, optional `recipient_key_id`), optional `encapsulated_dek`, `nonce_iv`, `auth_tag`, and `encrypted_payload`, strictly excluding mutable relay/transport metadata. | **Medha** | Formal team review and sign-off on the proposed `DEC-03-SIG-V1` and `DEC-03-AAD-V1` binary formats (`wire-protocol-v1.md` Section 4.3). | `OPEN` |
 | **DEC-04** | Security / Nonce | How is 96-bit AES-GCM nonce uniqueness guaranteed under each key across app reboots, crashes, and key lifecycles? (`security-design.md:24-25`) | **A:** Android Keystore internal hardware random generation with enforced per-key invocation limits and rapid key rotation.<br>**B:** Room SQLite atomic monotonic sequence counter with crash-safe anti-rollback journal. | **Medha** | Medha's formal review and sign-off on a cryptographic nonce architecture that justifies uniqueness under each AES-GCM key, establishes mandatory per-key invocation and rotation limits, and provides crash/reboot state recovery without counter rollback. Neither random nonces nor persistent counters are automatically safe; neither approach has been implemented, tested, or verified. | `OPEN` |
 | **DEC-05** | Security / Policy | How are compromised keys revoked across an offline mesh without internet access? (`security-design.md:26`) | **A:** Signed revocation gossip packets propagated via DTN.<br>**B:** Short-lived epoch keys expiring automatically. | **Medha** | Medha's specification of the offline revocation protocol. | `OPEN` |
-| **DEC-06** | Transport / Radio | What wire serialization format should be adopted for message envelopes? | **A:** Compact binary Protobuf or CBOR.<br>**B:** Canonical JSON with Base64 fields. | **Prathik** | Prathik's empirical BLE throughput and airtime benchmark across inventory devices. | `OPEN` |
-| **DEC-07** | Transport / Framing | What is the maximum allowable packet size and BLE MTU fragmentation limit? | **A:** 512 bytes (optimized for BLE GATT MTU).<br>**B:** 1500 bytes (optimized for Wi-Fi Direct). | **Prathik** | Physical device BLE MTU negotiation benchmarks on devices D1, D2, and D3 (`device-inventory.md`). | `OPEN` |
-| **DEC-08** | Transport / Privacy | How should peer identities be represented on the wire over BLE/Wi-Fi Direct to prevent physical tracking? | **A:** Ephemeral session tokens rotated hourly.<br>**B:** Truncated public key hashes. | **Prathik** | Prathik's review against Android Wi-Fi Direct/BLE MAC randomization behavior. | `OPEN` |
+| **DEC-06** | Transport / Radio | What wire serialization format should be adopted for message envelopes? | **Implemented Provisional (`Dec06BinaryWireEnvelopeCodec` `"RQW1"`):** Big-Endian binary wire codec encoding all `DEC-03` fields + `recipient_key_id` + `encapsulated_dek` + responder credential claims; verified end-to-end across `DtnSecureSosSubmissionGateway`, `BleGattOutgoingSender`/`BleGattIncomingReceiver`, `WifiDirectSocketSender`/`WifiDirectSocketReceiver`, and `MeshToDtnIngressBridge`. Alternatives (`Protobuf` / `CBOR` / `JSON+Base64`) remain documented in `experiments/simulator/`. | **Prathik** | Full-team ratification and physical BLE airtime throughput benchmark across inventory devices. | `IMPLEMENTED — PROVISIONAL` (`REQUIRES PHYSICAL VALIDATION`) |
+| **DEC-07** | Transport / Framing | What are the GATT UUIDs, Wi-Fi Direct service parameters, maximum allowable packet size, and BLE MTU fragmentation limits? | **Implemented Provisional (`MeshProtocolConfig` + `TransportFrameChunker` / `TransportFrameReassembler`):** Preserves BLE Service UUID `df0ee6ce-493b-4e02-adb3-ef15ba88282a`; provisional BLE Characteristic UUID `df0ee6ce-493b-4e02-adb3-ef15ba88282b`; dynamic ATT MTU negotiation (`23..517` clamped to `512`B BLE GATT write limit); Wi-Fi Direct DNS-SD `_resqnet._tcp` (`port=48951`, `1400`B TCP frames); `0x5251` 10-byte framing with `16,384`B max envelope, `512` max chunks, `16` concurrent sessions, `30,000`ms session timeout. | **Prathik** | Physical device BLE MTU negotiation & Wi-Fi Direct socket benchmarks on inventory devices (`device-inventory.md`) plus team sign-off on characteristic UUID & size bounds. | `IMPLEMENTED — PROVISIONAL` (`REQUIRES PHYSICAL VALIDATION`) |
+| **DEC-08** | Transport / Privacy | How should peer identities be represented on the wire over BLE/Wi-Fi Direct to prevent physical tracking? | **Implemented Provisional:** Advertisements (`BleAdvertiser`) and Wi-Fi Direct DNS-SD (`WifiDirectDiscoveryManager`) expose no device names, serials, or static MACs; `BleScanner`, `BleGattIncomingReceiver`, `WifiDirectDiscoveryManager`, and `WifiDirectSocketReceiver` assign ephemeral per-session UUID `peerId` / `sessionKey` tokens internally and never expose platform MAC addresses. | **Prathik** | Physical verification against Android BLE/Wi-Fi Direct MAC randomization across inventory devices. | `IMPLEMENTED — PROVISIONAL` (`REQUIRES PHYSICAL VALIDATION`) |
 | **DEC-09** | DTN / Capacity | What are the maximum queue capacity bounds and low-memory eviction policies for Android devices? | **A:** Fixed 500 messages with priority-tiered drop.<br>**B:** Dynamic capacity based on available flash storage. | **Pooja** | Pooja's SQLite memory benchmark on entry-level Android devices in `device-inventory.md`. | `OPEN` |
 | **DEC-10** | DTN / Retry | What retry backoff curve and neighbor forwarding parameters should be adopted? | **A:** Truncated exponential backoff with jitter.<br>**B:** Density-adaptive linear retry interval. | **Pooja** | Pooja's mesh simulation report demonstrating storm-suppression under congestion. | `OPEN` |
 | **DEC-11** | Gateway / API | What are the final REST API endpoint paths and HTTP status code semantics for duplicate ingestion? | **A:** `POST /api/v1/incidents/ingest` returning `201 Created` / `200 OK` (Duplicate).<br>**B:** `POST /api/v1/sos/envelope` returning `201 Created` / `409 Conflict`. | **Manvitha** | Manvitha's OpenAPI 3.0 specification approval for gateway and dashboard integration. | `OPEN` |

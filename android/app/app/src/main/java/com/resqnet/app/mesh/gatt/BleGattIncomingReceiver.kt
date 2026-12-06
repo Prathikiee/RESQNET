@@ -17,7 +17,10 @@ import com.resqnet.app.mesh.permissions.BlePermissionManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class BleGattUnavailableException :
     Exception("Bluetooth LE GATT server is unavailable")
@@ -33,6 +36,7 @@ internal interface BleGattServerController {
         fun onStartFailed(errorCode: Int)
         fun onPeerConnected(device: BluetoothDevice)
         fun onPeerDisconnected(device: BluetoothDevice)
+        fun onPeerMtuChanged(device: BluetoothDevice, mtu: Int) {}
         fun onCharacteristicWriteReceived(
             device: BluetoothDevice,
             requestId: Int,
@@ -88,6 +92,23 @@ internal class AndroidBleGattServerController(
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     callback.onStarted()
                 } else {
+                    val failedServer = synchronized(lock) {
+                        val current = activeServer
+                        if (current?.callback === callback) {
+                            activeServer = null
+                            current.gattServer
+                        } else {
+                            null
+                        }
+                    }
+                    try {
+                        failedServer?.clearServices()
+                    } catch (_: SecurityException) {
+                    }
+                    try {
+                        failedServer?.close()
+                    } catch (_: SecurityException) {
+                    }
                     callback.onStartFailed(status)
                 }
             }
@@ -97,10 +118,17 @@ internal class AndroidBleGattServerController(
                 status: Int,
                 newState: Int,
             ) {
-                when (newState) {
-                    BluetoothProfile.STATE_CONNECTED -> callback.onPeerConnected(device)
-                    BluetoothProfile.STATE_DISCONNECTED -> callback.onPeerDisconnected(device)
+                when {
+                    newState == BluetoothProfile.STATE_CONNECTED &&
+                        status == BluetoothGatt.GATT_SUCCESS -> callback.onPeerConnected(device)
+
+                    newState == BluetoothProfile.STATE_DISCONNECTED ||
+                        status != BluetoothGatt.GATT_SUCCESS -> callback.onPeerDisconnected(device)
                 }
+            }
+
+            override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+                callback.onPeerMtuChanged(device, mtu)
             }
 
             override fun onCharacteristicWriteRequest(
@@ -112,6 +140,13 @@ internal class AndroidBleGattServerController(
                 offset: Int,
                 value: ByteArray?,
             ) {
+                val targetServiceUuid = characteristic.service?.uuid
+                if (targetServiceUuid != null && targetServiceUuid != serviceUuid) {
+                    if (responseNeeded) {
+                        sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+                    }
+                    return
+                }
                 callback.onCharacteristicWriteReceived(
                     device = device,
                     requestId = requestId,
@@ -276,11 +311,18 @@ class BleGattIncomingReceiver internal constructor(
         RUNNING,
     }
 
+    private class PeerSessionState(
+        val sessionKey: String,
+        val writeMutex: Mutex = Mutex(),
+        val active: AtomicBoolean = AtomicBoolean(true),
+        @Volatile var negotiatedMtu: Int? = null,
+    )
+
     private data class ServerSession(
         val id: Long,
         val listener: Listener,
         val callback: BleGattServerController.Callback,
-        val ephemeralSessionsByAddress: MutableMap<String, String> = HashMap(),
+        val ephemeralSessionsByAddress: MutableMap<String, PeerSessionState> = HashMap(),
     )
 
     private val lock = Any()
@@ -293,6 +335,10 @@ class BleGattIncomingReceiver internal constructor(
     fun isRunning(): Boolean = synchronized(lock) { state == State.RUNNING }
 
     fun isStarting(): Boolean = synchronized(lock) { state == State.STARTING }
+
+    fun activePeerCount(): Int = synchronized(lock) {
+        activeSession?.ephemeralSessionsByAddress?.size ?: 0
+    }
 
     fun start(
         listener: Listener,
@@ -345,12 +391,19 @@ class BleGattIncomingReceiver internal constructor(
             }
 
             override fun onPeerConnected(device: BluetoothDevice) {
-                getOrCreateEphemeralSessionKey(session.id, device)
+                getOrCreateEphemeralPeerSession(session.id, device)
             }
 
             override fun onPeerDisconnected(device: BluetoothDevice) {
-                val disconnectedKey = removeEphemeralSessionKey(session.id, device) ?: return
-                ingressBridge.onPeerDisconnected(disconnectedKey)
+                val disconnected = removeEphemeralPeerSession(session.id, device) ?: return
+                disconnected.active.set(false)
+                ingressBridge.onPeerDisconnected(disconnected.sessionKey)
+            }
+
+            override fun onPeerMtuChanged(device: BluetoothDevice, mtu: Int) {
+                if (mtu > 0) {
+                    getOrCreateEphemeralPeerSession(session.id, device)?.negotiatedMtu = mtu
+                }
             }
 
             override fun onCharacteristicWriteReceived(
@@ -406,14 +459,15 @@ class BleGattIncomingReceiver internal constructor(
     }
 
     fun stop(): Boolean = synchronized(operationLock) {
-        val disconnectedKeys: List<String>
+        val disconnectedSessions: List<PeerSessionState>
         val session = synchronized(lock) {
             val current = activeSession
             if (current == null) {
-                disconnectedKeys = emptyList()
+                disconnectedSessions = emptyList()
                 null
             } else {
-                disconnectedKeys = current.ephemeralSessionsByAddress.values.toList()
+                disconnectedSessions = current.ephemeralSessionsByAddress.values.toList()
+                disconnectedSessions.forEach { it.active.set(false) }
                 current.ephemeralSessionsByAddress.clear()
                 activeSession = null
                 state = State.STOPPED
@@ -421,8 +475,8 @@ class BleGattIncomingReceiver internal constructor(
             }
         } ?: return@synchronized false
 
-        disconnectedKeys.forEach { sessionKey ->
-            ingressBridge.onPeerDisconnected(sessionKey)
+        disconnectedSessions.forEach { peerSession ->
+            ingressBridge.onPeerDisconnected(peerSession.sessionKey)
         }
 
         return@synchronized try {
@@ -474,7 +528,7 @@ class BleGattIncomingReceiver internal constructor(
             return
         }
 
-        val sessionKey = getOrCreateEphemeralSessionKey(sessionId, device)
+        val peerSession = getOrCreateEphemeralPeerSession(sessionId, device)
             ?: run {
                 if (responseNeeded) {
                     gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
@@ -486,37 +540,61 @@ class BleGattIncomingReceiver internal constructor(
         coroutineScope.launch {
             var responseSent = false
             try {
-                val outcome = ingressBridge.onIncomingFrameChunk(sessionKey, payloadCopy)
-                if (responseNeeded) {
-                    val status = when (outcome) {
-                        is MeshIngressOutcome.AwaitingMoreChunks,
-                        is MeshIngressOutcome.Enqueued,
-                        -> BluetoothGatt.GATT_SUCCESS
-
-                        is MeshIngressOutcome.Rejected,
-                        is MeshIngressOutcome.Failed,
-                        -> BluetoothGatt.GATT_FAILURE
+                peerSession.writeMutex.withLock {
+                    if (!peerSession.active.get() ||
+                        synchronized(lock) { activeSession?.id != sessionId }
+                    ) {
+                        if (responseNeeded) {
+                            gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                            responseSent = true
+                        }
+                        return@withLock
                     }
-                    gattController.sendResponse(device, requestId, status, 0, null)
-                    responseSent = true
+
+                    val outcome = ingressBridge.onIncomingFrameChunk(peerSession.sessionKey, payloadCopy)
+                    if (!peerSession.active.get()) {
+                        ingressBridge.onPeerDisconnected(peerSession.sessionKey)
+                        if (responseNeeded) {
+                            gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                            responseSent = true
+                        }
+                        return@withLock
+                    }
+
+                    if (responseNeeded) {
+                        val status = when (outcome) {
+                            is MeshIngressOutcome.AwaitingMoreChunks,
+                            is MeshIngressOutcome.Enqueued,
+                            -> BluetoothGatt.GATT_SUCCESS
+
+                            is MeshIngressOutcome.Rejected,
+                            is MeshIngressOutcome.Failed,
+                            -> BluetoothGatt.GATT_FAILURE
+                        }
+                        gattController.sendResponse(device, requestId, status, 0, null)
+                        responseSent = true
+                    }
+                    val listener = synchronized(lock) {
+                        activeSession?.takeIf { it.id == sessionId }?.listener
+                    }
+                    listener?.onEnvelopeIngested(outcome)
                 }
-                val listener = synchronized(lock) {
-                    activeSession?.takeIf { it.id == sessionId }?.listener
-                }
-                listener?.onEnvelopeIngested(outcome)
             } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Ensure the remote GATT client receives failure rather than timing out.
+            } finally {
                 if (responseNeeded && !responseSent) {
                     gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 }
-                throw cancelled
             }
         }
     }
 
-    private fun getOrCreateEphemeralSessionKey(
+    private fun getOrCreateEphemeralPeerSession(
         sessionId: Long,
         device: BluetoothDevice,
-    ): String? = synchronized(lock) {
+    ): PeerSessionState? = synchronized(lock) {
         val current = activeSession?.takeIf { it.id == sessionId } ?: return@synchronized null
         val address = try {
             device.address
@@ -524,14 +602,14 @@ class BleGattIncomingReceiver internal constructor(
             return@synchronized null
         } ?: return@synchronized null
         current.ephemeralSessionsByAddress.getOrPut(address) {
-            UUID.randomUUID().toString()
+            PeerSessionState(sessionKey = UUID.randomUUID().toString())
         }
     }
 
-    private fun removeEphemeralSessionKey(
+    private fun removeEphemeralPeerSession(
         sessionId: Long,
         device: BluetoothDevice,
-    ): String? = synchronized(lock) {
+    ): PeerSessionState? = synchronized(lock) {
         val current = activeSession?.takeIf { it.id == sessionId } ?: return@synchronized null
         val address = try {
             device.address
@@ -544,6 +622,7 @@ class BleGattIncomingReceiver internal constructor(
     private fun clearSession(sessionId: Long) {
         synchronized(lock) {
             if (activeSession?.id == sessionId) {
+                activeSession?.ephemeralSessionsByAddress?.values?.forEach { it.active.set(false) }
                 activeSession?.ephemeralSessionsByAddress?.clear()
                 activeSession = null
                 state = State.STOPPED

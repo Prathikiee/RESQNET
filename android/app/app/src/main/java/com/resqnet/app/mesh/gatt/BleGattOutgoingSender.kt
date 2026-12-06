@@ -5,22 +5,51 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import com.resqnet.app.dtn.queue.DtnTransportBridge
 import com.resqnet.app.mesh.adapter.BleAdapterManager
+import com.resqnet.app.mesh.config.MeshProtocolConfig
 import com.resqnet.app.mesh.ingress.FrameReassemblyConfig
 import com.resqnet.app.mesh.ingress.TransportFrameChunker
 import com.resqnet.app.mesh.permissions.BlePermissionManager
 import com.resqnet.app.mesh.scanner.BlePeer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
-import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class BleGattFrameSendStatus {
+    SENT,
+    PEER_REJECTED,
+    CONNECTION_LOST,
+    TIMED_OUT,
+    UNAVAILABLE,
+}
+
+internal interface BleGattClientSession : AutoCloseable {
+    val negotiatedMtu: Int
+
+    suspend fun sendFrames(
+        frames: List<ByteArray>,
+        transferTimeoutMillis: Long,
+        maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
+    ): BleGattFrameSendStatus
+
+    override fun close()
+
+    companion object {
+        const val DEFAULT_MAX_CHUNK_RETRIES: Int = 3
+    }
+}
 
 /**
  * Abstraction over Android [BluetoothGatt] client write sessions for unit-testable outbound
@@ -34,6 +63,47 @@ internal interface BleGattClientController {
         frames: List<ByteArray>,
         writeTimeoutMillis: Long,
     ): Boolean
+
+    suspend fun openSession(
+        device: BluetoothDevice,
+        serviceUuid: UUID,
+        characteristicUuid: UUID,
+        requestedMtu: Int,
+        defaultMtu: Int,
+        connectTimeoutMillis: Long,
+    ): BleGattClientSession? = LegacyWrappingGattSession(
+        delegate = this,
+        device = device,
+        serviceUuid = serviceUuid,
+        characteristicUuid = characteristicUuid,
+        negotiatedMtu = maxOf(defaultMtu, requestedMtu),
+    )
+}
+
+private class LegacyWrappingGattSession(
+    private val delegate: BleGattClientController,
+    private val device: BluetoothDevice,
+    private val serviceUuid: UUID,
+    private val characteristicUuid: UUID,
+    override val negotiatedMtu: Int,
+) : BleGattClientSession {
+    override suspend fun sendFrames(
+        frames: List<ByteArray>,
+        transferTimeoutMillis: Long,
+        maxChunkRetries: Int,
+    ): BleGattFrameSendStatus {
+        if (frames.isEmpty()) return BleGattFrameSendStatus.PEER_REJECTED
+        val ok = delegate.sendFrames(
+            device = device,
+            serviceUuid = serviceUuid,
+            characteristicUuid = characteristicUuid,
+            frames = frames,
+            writeTimeoutMillis = transferTimeoutMillis,
+        )
+        return if (ok) BleGattFrameSendStatus.SENT else BleGattFrameSendStatus.CONNECTION_LOST
+    }
+
+    override fun close() = Unit
 }
 
 internal class AndroidBleGattClientController(
@@ -49,157 +119,327 @@ internal class AndroidBleGattClientController(
         writeTimeoutMillis: Long,
     ): Boolean {
         if (frames.isEmpty()) return false
-        return withTimeoutOrNull(writeTimeoutMillis) {
-            suspendCancellableCoroutine { continuation ->
-                val lock = Any()
-                var gattRef: BluetoothGatt? = null
-                var targetChar: BluetoothGattCharacteristic? = null
-                var nextFrameIndex = 0
-                var finished = false
+        val session = openSession(
+            device = device,
+            serviceUuid = serviceUuid,
+            characteristicUuid = characteristicUuid,
+            requestedMtu = MeshProtocolConfig.BLE_DEFAULT_REQUESTED_MTU,
+            defaultMtu = MeshProtocolConfig.BLE_MIN_ATT_MTU,
+            connectTimeoutMillis = writeTimeoutMillis,
+        ) ?: return false
+        return session.use {
+            it.sendFrames(frames, writeTimeoutMillis) == BleGattFrameSendStatus.SENT
+        }
+    }
 
-                fun complete(success: Boolean, gatt: BluetoothGatt?) {
-                    val shouldResume = synchronized(lock) {
-                        if (finished) {
-                            false
-                        } else {
-                            finished = true
-                            true
-                        }
+    @Suppress("DEPRECATION")
+    override suspend fun openSession(
+        device: BluetoothDevice,
+        serviceUuid: UUID,
+        characteristicUuid: UUID,
+        requestedMtu: Int,
+        defaultMtu: Int,
+        connectTimeoutMillis: Long,
+    ): BleGattClientSession? {
+        val lock = Any()
+        val closed = AtomicBoolean(false)
+        val connectedDeferred = CompletableDeferred<Boolean>()
+        val mtuDeferred = CompletableDeferred<Int>()
+        val servicesDeferred = CompletableDeferred<BluetoothGattCharacteristic?>()
+        var gattRef: BluetoothGatt? = null
+        var activeWriteDeferred: CompletableDeferred<Int>? = null
+
+        fun cleanupGatt() {
+            val gatt = synchronized(lock) {
+                val ref = gattRef
+                gattRef = null
+                val pending = activeWriteDeferred
+                activeWriteDeferred = null
+                pending?.complete(STATUS_DISCONNECTED)
+                ref
+            }
+            if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+            if (!mtuDeferred.isCompleted) mtuDeferred.complete(defaultMtu)
+            if (!servicesDeferred.isCompleted) servicesDeferred.complete(null)
+            try {
+                gatt?.disconnect()
+            } catch (_: SecurityException) {
+            }
+            try {
+                gatt?.close()
+            } catch (_: SecurityException) {
+            }
+        }
+
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    closed.set(true)
+                    if (!connectedDeferred.isCompleted) {
+                        connectedDeferred.complete(false)
                     }
-                    if (!shouldResume) return
-                    try {
-                        gatt?.disconnect()
-                    } catch (_: SecurityException) {
-                    }
-                    try {
-                        gatt?.close()
-                    } catch (_: SecurityException) {
-                    }
-                    if (continuation.isActive) {
-                        continuation.resume(success)
-                    }
+                    cleanupGatt()
+                    return
                 }
-
-                @Suppress("DEPRECATION")
-                fun writeNextFrame(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic): Boolean {
-                    val frame = synchronized(lock) {
-                        if (finished || nextFrameIndex >= frames.size) return false
-                        frames[nextFrameIndex++]
-                    }
-                    return try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val status = gatt.writeCharacteristic(
-                                characteristic,
-                                frame,
-                                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-                            )
-                            status == BluetoothGatt.GATT_SUCCESS
-                        } else {
-                            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                            characteristic.value = frame
-                            gatt.writeCharacteristic(characteristic)
-                        }
-                    } catch (_: SecurityException) {
-                        false
-                    }
-                }
-
-                val callback = object : BluetoothGattCallback() {
-                    override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            complete(false, gatt)
-                            return
-                        }
-                        when (newState) {
-                            BluetoothProfile.STATE_CONNECTED -> {
-                                val startedDiscovery = try {
-                                    gatt.discoverServices()
-                                } catch (_: SecurityException) {
-                                    false
-                                }
-                                if (!startedDiscovery) {
-                                    complete(false, gatt)
-                                }
-                            }
-                            BluetoothProfile.STATE_DISCONNECTED -> complete(false, gatt)
-                        }
-                    }
-
-                    override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            complete(false, gatt)
-                            return
-                        }
-                        val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(characteristicUuid)
-                        if (characteristic == null) {
-                            complete(false, gatt)
-                            return
-                        }
-                        synchronized(lock) {
-                            targetChar = characteristic
-                        }
-                        if (!writeNextFrame(gatt, characteristic)) {
-                            complete(false, gatt)
-                        }
-                    }
-
-                    override fun onCharacteristicWrite(
-                        gatt: BluetoothGatt,
-                        characteristic: BluetoothGattCharacteristic,
-                        status: Int,
-                    ) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            complete(false, gatt)
-                            return
-                        }
-                        val done = synchronized(lock) { nextFrameIndex >= frames.size }
-                        if (done) {
-                            complete(true, gatt)
-                            return
-                        }
-                        val currentChar = synchronized(lock) { targetChar }
-                        if (currentChar == null || !writeNextFrame(gatt, currentChar)) {
-                            complete(false, gatt)
-                        }
-                    }
-                }
-
-                continuation.invokeOnCancellation {
-                    val gatt = synchronized(lock) {
-                        finished = true
-                        gattRef
-                    }
-                    try {
-                        gatt?.disconnect()
-                    } catch (_: SecurityException) {
-                    }
-                    try {
-                        gatt?.close()
-                    } catch (_: SecurityException) {
-                    }
-                }
-
-                val openedGatt = try {
-                    device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
-                } catch (_: SecurityException) {
-                    null
-                }
-                if (openedGatt == null) {
-                    complete(false, null)
-                } else {
-                    val alreadyFinished = synchronized(lock) {
-                        gattRef = openedGatt
-                        finished
-                    }
-                    if (alreadyFinished) {
-                        try {
-                            openedGatt.close()
-                        } catch (_: SecurityException) {
-                        }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (!connectedDeferred.isCompleted) {
+                        connectedDeferred.complete(true)
                     }
                 }
             }
-        } ?: false
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                val effective = if (status == BluetoothGatt.GATT_SUCCESS && mtu >= MeshProtocolConfig.BLE_MIN_ATT_MTU) {
+                    mtu
+                } else {
+                    defaultMtu
+                }
+                if (!mtuDeferred.isCompleted) {
+                    mtuDeferred.complete(effective)
+                }
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    if (!servicesDeferred.isCompleted) servicesDeferred.complete(null)
+                    return
+                }
+                val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(characteristicUuid)
+                if (!servicesDeferred.isCompleted) {
+                    servicesDeferred.complete(characteristic)
+                }
+            }
+
+            override fun onCharacteristicWrite(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int,
+            ) {
+                val pending = synchronized(lock) {
+                    val current = activeWriteDeferred
+                    activeWriteDeferred = null
+                    current
+                }
+                pending?.complete(status)
+            }
+        }
+
+        val openedGatt = try {
+            device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
+        } catch (_: SecurityException) {
+            null
+        }
+        if (openedGatt == null) {
+            return null
+        }
+
+        synchronized(lock) {
+            gattRef = openedGatt
+        }
+
+        try {
+            val connected = withTimeoutOrNull(connectTimeoutMillis) {
+                connectedDeferred.await()
+            } ?: false
+            if (!connected || closed.get()) {
+                cleanupGatt()
+                return null
+            }
+
+            val negotiatedMtu = if (requestedMtu > defaultMtu) {
+                val mtuStarted = try {
+                    openedGatt.requestMtu(requestedMtu)
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (mtuStarted) {
+                    withTimeoutOrNull(MTU_NEGOTIATION_TIMEOUT_MILLIS) {
+                        mtuDeferred.await()
+                    } ?: defaultMtu
+                } else {
+                    defaultMtu
+                }
+            } else {
+                defaultMtu
+            }
+
+            if (closed.get()) {
+                cleanupGatt()
+                return null
+            }
+
+            val discoveryStarted = try {
+                openedGatt.discoverServices()
+            } catch (_: SecurityException) {
+                false
+            }
+            if (!discoveryStarted) {
+                cleanupGatt()
+                return null
+            }
+
+            val characteristic = withTimeoutOrNull(connectTimeoutMillis) {
+                servicesDeferred.await()
+            }
+            if (characteristic == null || closed.get()) {
+                cleanupGatt()
+                return null
+            }
+
+            return object : BleGattClientSession {
+                override val negotiatedMtu: Int = negotiatedMtu
+
+                override suspend fun sendFrames(
+                    frames: List<ByteArray>,
+                    transferTimeoutMillis: Long,
+                    maxChunkRetries: Int,
+                ): BleGattFrameSendStatus {
+                    if (frames.isEmpty()) return BleGattFrameSendStatus.PEER_REJECTED
+                    if (closed.get()) return BleGattFrameSendStatus.CONNECTION_LOST
+
+                    val result = withTimeoutOrNull(transferTimeoutMillis) {
+                        for (frame in frames) {
+                            var chunkSent = false
+                            for (attempt in 0..maxChunkRetries) {
+                                if (closed.get()) {
+                                    return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                                }
+                                val writeDeferred = CompletableDeferred<Int>()
+                                synchronized(lock) {
+                                    if (closed.get()) {
+                                        writeDeferred.complete(STATUS_DISCONNECTED)
+                                    } else {
+                                        activeWriteDeferred = writeDeferred
+                                    }
+                                }
+                                if (writeDeferred.isCompleted) {
+                                    return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                                }
+
+                                val writeInitiation = try {
+                                    initiateCharacteristicWrite(openedGatt, characteristic, frame)
+                                } catch (_: SecurityException) {
+                                    synchronized(lock) { activeWriteDeferred = null }
+                                    return@withTimeoutOrNull BleGattFrameSendStatus.UNAVAILABLE
+                                }
+
+                                when (writeInitiation) {
+                                    WriteInitResult.STARTED -> Unit
+                                    WriteInitResult.BUSY -> {
+                                        synchronized(lock) {
+                                            if (activeWriteDeferred === writeDeferred) {
+                                                activeWriteDeferred = null
+                                            }
+                                        }
+                                        if (attempt < maxChunkRetries) {
+                                            delay(RETRY_BACKOFF_MILLIS * (attempt + 1))
+                                            continue
+                                        }
+                                        return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                                    }
+                                    WriteInitResult.FAILED -> {
+                                        synchronized(lock) {
+                                            if (activeWriteDeferred === writeDeferred) {
+                                                activeWriteDeferred = null
+                                            }
+                                        }
+                                        return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                                    }
+                                }
+
+                                val gattStatus = writeDeferred.await()
+                                when {
+                                    gattStatus == BluetoothGatt.GATT_SUCCESS -> {
+                                        chunkSent = true
+                                        break
+                                    }
+
+                                    gattStatus == STATUS_DISCONNECTED ->
+                                        return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+
+                                    gattStatus == GATT_BUSY_STATUS && attempt < maxChunkRetries -> {
+                                        delay(RETRY_BACKOFF_MILLIS * (attempt + 1))
+                                        continue
+                                    }
+
+                                    isPeerRejectionStatus(gattStatus) ->
+                                        return@withTimeoutOrNull BleGattFrameSendStatus.PEER_REJECTED
+
+                                    else ->
+                                        return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                                }
+                            }
+                            if (!chunkSent) {
+                                return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
+                            }
+                        }
+                        BleGattFrameSendStatus.SENT
+                    }
+                    return result ?: run {
+                        close()
+                        BleGattFrameSendStatus.TIMED_OUT
+                    }
+                }
+
+                override fun close() {
+                    closed.set(true)
+                    cleanupGatt()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            closed.set(true)
+            cleanupGatt()
+            throw cancelled
+        } catch (_: Exception) {
+            closed.set(true)
+            cleanupGatt()
+            return null
+        }
+    }
+
+    private enum class WriteInitResult {
+        STARTED,
+        BUSY,
+        FAILED,
+    }
+
+    @Suppress("DEPRECATION")
+    private fun initiateCharacteristicWrite(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        frame: ByteArray,
+    ): WriteInitResult {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            when (
+                gatt.writeCharacteristic(
+                    characteristic,
+                    frame,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                )
+            ) {
+                BluetoothStatusCodes.SUCCESS -> WriteInitResult.STARTED
+                BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY -> WriteInitResult.BUSY
+                else -> WriteInitResult.FAILED
+            }
+        } else {
+            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            characteristic.value = frame
+            if (gatt.writeCharacteristic(characteristic)) WriteInitResult.STARTED else WriteInitResult.BUSY
+        }
+    }
+
+    private fun isPeerRejectionStatus(status: Int): Boolean =
+        status == BluetoothGatt.GATT_FAILURE ||
+            status == BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH ||
+            status == BluetoothGatt.GATT_INVALID_OFFSET ||
+            status == BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED ||
+            status == BluetoothGatt.GATT_WRITE_NOT_PERMITTED
+
+    private companion object {
+        const val STATUS_DISCONNECTED: Int = -1
+        const val GATT_BUSY_STATUS: Int = 132
+        const val MTU_NEGOTIATION_TIMEOUT_MILLIS: Long = 2_500L
+        const val RETRY_BACKOFF_MILLIS: Long = 25L
     }
 }
 
@@ -209,6 +449,8 @@ sealed interface OutboundMeshTransferResult {
         val succeededCount: Int,
         val failedCount: Int,
         val skippedOrUnclaimedCount: Int,
+        val negotiatedMtu: Int? = null,
+        val abortedDueToLinkLoss: Boolean = false,
     ) : OutboundMeshTransferResult
 
     object Unsupported : OutboundMeshTransferResult
@@ -221,8 +463,10 @@ sealed interface OutboundMeshTransferResult {
  * Bridges queued DTN envelopes ([DtnTransportBridge]) to discovered BLE GATT peers ([BlePeer])
  * using `0x5251` bounded framing compatible with [BleGattIncomingReceiver].
  *
- * Guarantees atomic `TRANSMITTING` claim transitions, per-transfer timeout bounding, and
- * non-cancellable rollback to `QUEUED_OFFLINE`/backoff when cancelled mid-flight.
+ * Guarantees dynamic ATT MTU negotiation before chunking, bounded hop-level chunk retries,
+ * single-session multi-envelope batching, atomic `TRANSMITTING` claim transitions, batch abort
+ * on link drop (leaving unclaimed envelopes untouched in `QUEUED_OFFLINE`), and non-cancellable
+ * rollback to `QUEUED_OFFLINE`/backoff when cancelled or failed mid-flight.
  */
 class BleGattOutgoingSender internal constructor(
     private val serviceUuid: UUID,
@@ -233,6 +477,7 @@ class BleGattOutgoingSender internal constructor(
     private val maxWriteChunkBytes: Int = BleGattIncomingReceiver.DEFAULT_MAX_WRITE_CHUNK_BYTES,
     private val frameReassemblyConfig: FrameReassemblyConfig = FrameReassemblyConfig(),
     private val envelopeTransferTimeoutMillis: Long = DEFAULT_TRANSFER_TIMEOUT_MILLIS,
+    private val maxChunkRetries: Int = BleGattClientSession.DEFAULT_MAX_CHUNK_RETRIES,
 ) {
     constructor(
         context: Context,
@@ -243,6 +488,7 @@ class BleGattOutgoingSender internal constructor(
         maxWriteChunkBytes: Int = BleGattIncomingReceiver.DEFAULT_MAX_WRITE_CHUNK_BYTES,
         frameReassemblyConfig: FrameReassemblyConfig = FrameReassemblyConfig(),
         envelopeTransferTimeoutMillis: Long = DEFAULT_TRANSFER_TIMEOUT_MILLIS,
+        maxChunkRetries: Int = BleGattClientSession.DEFAULT_MAX_CHUNK_RETRIES,
     ) : this(
         serviceUuid = serviceUuid,
         incomingCharacteristicUuid = incomingCharacteristicUuid,
@@ -252,9 +498,13 @@ class BleGattOutgoingSender internal constructor(
         maxWriteChunkBytes = maxWriteChunkBytes,
         frameReassemblyConfig = frameReassemblyConfig,
         envelopeTransferTimeoutMillis = envelopeTransferTimeoutMillis,
+        maxChunkRetries = maxChunkRetries,
     )
 
     private val transferMutex = Mutex()
+    private val activeLock = Any()
+    private var activeJob: Job? = null
+    private var activeSession: BleGattClientSession? = null
 
     init {
         require(serviceUuid != incomingCharacteristicUuid) {
@@ -262,6 +512,23 @@ class BleGattOutgoingSender internal constructor(
         }
         require(maxWriteChunkBytes > 0) { "maxWriteChunkBytes must be > 0" }
         require(envelopeTransferTimeoutMillis > 0L) { "envelopeTransferTimeoutMillis must be > 0" }
+        require(maxChunkRetries >= 0) { "maxChunkRetries must be >= 0" }
+    }
+
+    fun isTransferActive(): Boolean = transferMutex.isLocked
+
+    fun cancelActiveTransfers() {
+        val (job, session) = synchronized(activeLock) {
+            val j = activeJob
+            val s = activeSession
+            activeSession = null
+            j to s
+        }
+        try {
+            session?.close()
+        } catch (_: Exception) {
+        }
+        job?.cancel(CancellationException("BLE mesh transfer cancelled"))
     }
 
     suspend fun flushPendingToPeer(
@@ -274,6 +541,11 @@ class BleGattOutgoingSender internal constructor(
         if (!transferMutex.tryLock()) {
             return OutboundMeshTransferResult.TransferInProgress
         }
+        val callerJob = currentCoroutineContext()[Job]
+        synchronized(activeLock) {
+            activeJob = callerJob
+        }
+
         try {
             val status = adapterManager.getStatus(
                 capabilities = setOf(BlePermissionManager.Capability.CONNECT),
@@ -289,62 +561,130 @@ class BleGattOutgoingSender internal constructor(
             }
 
             val pending = dtnTransportBridge.getPendingEnvelopesForTransmission(maxBatchCount)
+            if (pending.isEmpty()) {
+                return OutboundMeshTransferResult.Completed(
+                    attemptedCount = 0,
+                    succeededCount = 0,
+                    failedCount = 0,
+                    skippedOrUnclaimedCount = 0,
+                )
+            }
+
+            val requestedMtu = minOf(
+                MeshProtocolConfig.BLE_DEFAULT_REQUESTED_MTU,
+                maxWriteChunkBytes + TransportFrameChunker.DEFAULT_ATT_HEADER_BYTES,
+            ).coerceAtLeast(MeshProtocolConfig.BLE_MIN_ATT_MTU)
+
+            val session = clientController.openSession(
+                device = peer.bluetoothDevice,
+                serviceUuid = serviceUuid,
+                characteristicUuid = incomingCharacteristicUuid,
+                requestedMtu = requestedMtu,
+                defaultMtu = MeshProtocolConfig.BLE_MIN_ATT_MTU,
+                connectTimeoutMillis = envelopeTransferTimeoutMillis,
+            ) ?: return OutboundMeshTransferResult.Completed(
+                attemptedCount = 0,
+                succeededCount = 0,
+                failedCount = 0,
+                skippedOrUnclaimedCount = 0,
+                negotiatedMtu = null,
+                abortedDueToLinkLoss = true,
+            )
+
+            synchronized(activeLock) {
+                activeSession = session
+            }
+
             var attempted = 0
             var succeeded = 0
             var failed = 0
             var skipped = 0
+            var abortedDueToLinkLoss = false
+            val negotiatedMtu = session.negotiatedMtu
 
-            for (envelope in pending) {
-                val claimed = dtnTransportBridge.onTransmissionStarted(envelope.messageId)
-                if (!claimed) {
-                    skipped++
-                    continue
-                }
-                attempted++
-                val frames = try {
-                    TransportFrameChunker.chunkEnvelope(
-                        rawEnvelopeBytes = envelope.rawEnvelopeBytes,
-                        maxFrameBytes = maxWriteChunkBytes,
-                        config = frameReassemblyConfig,
+            session.use { active ->
+                val effectiveMaxFrameBytes = try {
+                    TransportFrameChunker.maxFrameBytesForAttMtu(
+                        attMtu = negotiatedMtu,
+                        configuredMaxFrameBytes = maxWriteChunkBytes,
                     )
                 } catch (_: IllegalArgumentException) {
-                    withContext(NonCancellable) {
-                        dtnTransportBridge.onTransmissionFailed(envelope.messageId)
-                    }
-                    failed++
-                    continue
-                }
-
-                val sent = try {
-                    clientController.sendFrames(
-                        device = peer.bluetoothDevice,
-                        serviceUuid = serviceUuid,
-                        characteristicUuid = incomingCharacteristicUuid,
-                        frames = frames,
-                        writeTimeoutMillis = envelopeTransferTimeoutMillis,
+                    return OutboundMeshTransferResult.Completed(
+                        attemptedCount = 0,
+                        succeededCount = 0,
+                        failedCount = 0,
+                        skippedOrUnclaimedCount = 0,
+                        negotiatedMtu = negotiatedMtu,
+                        abortedDueToLinkLoss = true,
                     )
-                } catch (cancelled: CancellationException) {
-                    withContext(NonCancellable) {
-                        dtnTransportBridge.onTransmissionFailed(envelope.messageId)
-                    }
-                    throw cancelled
-                } catch (_: Exception) {
-                    false
                 }
 
-                if (sent) {
-                    withContext(NonCancellable) {
-                        dtnTransportBridge.onTransmissionSuccess(
-                            messageId = envelope.messageId,
-                            reachedGateway = reachedGateway,
+                for (envelope in pending) {
+                    val claimed = dtnTransportBridge.onTransmissionStarted(envelope.messageId)
+                    if (!claimed) {
+                        skipped++
+                        continue
+                    }
+                    attempted++
+                    val frames = try {
+                        TransportFrameChunker.chunkEnvelope(
+                            rawEnvelopeBytes = envelope.rawEnvelopeBytes,
+                            maxFrameBytes = effectiveMaxFrameBytes,
+                            config = frameReassemblyConfig,
                         )
+                    } catch (_: IllegalArgumentException) {
+                        withContext(NonCancellable) {
+                            dtnTransportBridge.onTransmissionFailed(envelope.messageId)
+                        }
+                        failed++
+                        continue
                     }
-                    succeeded++
-                } else {
-                    withContext(NonCancellable) {
-                        dtnTransportBridge.onTransmissionFailed(envelope.messageId)
+
+                    val sendStatus = try {
+                        active.sendFrames(
+                            frames = frames,
+                            transferTimeoutMillis = envelopeTransferTimeoutMillis,
+                            maxChunkRetries = maxChunkRetries,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        withContext(NonCancellable) {
+                            dtnTransportBridge.onTransmissionFailed(envelope.messageId)
+                        }
+                        throw cancelled
+                    } catch (_: Exception) {
+                        BleGattFrameSendStatus.CONNECTION_LOST
                     }
-                    failed++
+
+                    when (sendStatus) {
+                        BleGattFrameSendStatus.SENT -> {
+                            withContext(NonCancellable) {
+                                dtnTransportBridge.onTransmissionSuccess(
+                                    messageId = envelope.messageId,
+                                    reachedGateway = reachedGateway,
+                                )
+                            }
+                            succeeded++
+                        }
+
+                        BleGattFrameSendStatus.PEER_REJECTED -> {
+                            withContext(NonCancellable) {
+                                dtnTransportBridge.onTransmissionFailed(envelope.messageId)
+                            }
+                            failed++
+                        }
+
+                        BleGattFrameSendStatus.CONNECTION_LOST,
+                        BleGattFrameSendStatus.TIMED_OUT,
+                        BleGattFrameSendStatus.UNAVAILABLE,
+                        -> {
+                            withContext(NonCancellable) {
+                                dtnTransportBridge.onTransmissionFailed(envelope.messageId)
+                            }
+                            failed++
+                            abortedDueToLinkLoss = true
+                            break
+                        }
+                    }
                 }
             }
 
@@ -353,8 +693,16 @@ class BleGattOutgoingSender internal constructor(
                 succeededCount = succeeded,
                 failedCount = failed,
                 skippedOrUnclaimedCount = skipped,
+                negotiatedMtu = negotiatedMtu,
+                abortedDueToLinkLoss = abortedDueToLinkLoss,
             )
         } finally {
+            synchronized(activeLock) {
+                activeSession = null
+                if (activeJob === callerJob) {
+                    activeJob = null
+                }
+            }
             transferMutex.unlock()
         }
     }

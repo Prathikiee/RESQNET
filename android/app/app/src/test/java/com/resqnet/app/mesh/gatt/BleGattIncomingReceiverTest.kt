@@ -38,9 +38,12 @@ import com.resqnet.app.security.verification.SecurityVerificationCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.Executors
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -159,14 +162,106 @@ class BleGattIncomingReceiverTest {
         assertEquals(MeshIngressStage.SECURITY_VERIFICATION, dupOutcome.stage)
         assertEquals(BluetoothGatt.GATT_FAILURE, controller.responses.last().status)
 
-        // Unsupported characteristic or prepared write offset rejected at GATT layer
+        // Unsupported characteristic or prepared write offset or oversized write rejected at GATT layer
         controller.callbacks.single().onCharacteristicWriteReceived(remote, 15, UUID.randomUUID(), false, true, 0, part0)
         assertEquals(BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, controller.responses.last().status)
         controller.callbacks.single().onCharacteristicWriteReceived(remote, 16, charUuid, true, true, 4, part0)
         assertEquals(BluetoothGatt.GATT_INVALID_OFFSET, controller.responses.last().status)
+        controller.callbacks.single().onCharacteristicWriteReceived(remote, 17, charUuid, false, true, 0, ByteArray(513) { 1 })
+        assertEquals(BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, controller.responses.last().status)
 
         assertTrue(receiver.stop())
         assertFalse(receiver.isRunning())
+    }
+
+    @Test
+    fun startFailureAllowsCleanRestartAndMtuChangeUpdatesSafely() {
+        prepareReadyDevice()
+        val controller = FakeGattController()
+        val reassembler = TransportFrameReassembler()
+        val receiver = createReceiver(controller, reassembler = reassembler)
+        val listener = RecordingListener()
+
+        assertEquals(BleGattIncomingReceiver.StartResult.Starting, receiver.start(listener, sdkInt = 35))
+        controller.callbacks[0].onStartFailed(BluetoothGatt.GATT_FAILURE)
+        assertEquals(listOf(BluetoothGatt.GATT_FAILURE), listener.failedCodes)
+        assertFalse(receiver.isRunning())
+        assertFalse(receiver.isStarting())
+
+        // Restarting after async start failure must succeed cleanly
+        assertEquals(BleGattIncomingReceiver.StartResult.Starting, receiver.start(listener, sdkInt = 35))
+        controller.callbacks[1].onStarted()
+        assertTrue(receiver.isRunning())
+
+        val remote = remoteDevice("AA:BB:CC:DD:EE:09")
+        controller.callbacks[1].onPeerConnected(remote)
+        controller.callbacks[1].onPeerMtuChanged(remote, 247)
+        assertEquals(1, receiver.activePeerCount())
+
+        controller.callbacks[1].onPeerDisconnected(remote)
+        assertEquals(0, receiver.activePeerCount())
+        assertTrue(receiver.stop())
+    }
+
+    @Test
+    fun staleWriteAfterDisconnectIsRejectedWithoutOrphaningReassemblySession() = runBlocking {
+        prepareReadyDevice()
+        val controller = FakeGattController()
+        val reassembler = TransportFrameReassembler()
+        val executor = Executors.newSingleThreadExecutor()
+        val delayedDispatcher = executor.asCoroutineDispatcher()
+        try {
+            val store = FailClosedReplayRecordStoreAdapter(RoomReplayRecordStore(database, database.dedupDao()))
+            val coordinator = SecurityVerificationCoordinator(
+                signatureVerifier = TinkEd25519SignatureVerifier(),
+                senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                replayDetector = DefaultReplayDetector(store, currentTimeMillis = { 20_000L }),
+            )
+            val ingress = SecureDtnIngress(database, CoordinatorMeshIncomingSecurityPort(coordinator))
+            val bridge = MeshToDtnIngressBridge(
+                secureDtnIngress = ingress,
+                wireEnvelopeParser = SimpleGattTestParser(),
+                frameReassembler = reassembler,
+                validator = InboundEnvelopeValidator(),
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val delayedScope = CoroutineScope(SupervisorJob() + delayedDispatcher)
+            val receiver = BleGattIncomingReceiver(
+                serviceUuid = serviceUuid,
+                incomingCharacteristicUuid = charUuid,
+                ingressBridge = bridge,
+                adapterManager = BleAdapterManager(context),
+                gattController = controller,
+                coroutineScope = delayedScope,
+            )
+            val listener = RecordingListener()
+            receiver.start(listener, sdkInt = 35)
+            controller.callbacks.single().onStarted()
+
+            val remote = remoteDevice("AA:BB:CC:DD:EE:77")
+            val msgBytes = buildSignedWireBytes("stale-after-disc")
+            val part0 = TransportFrameHeader.encodeFrame(msgBytes.size, 0, 2, msgBytes.copyOfRange(0, msgBytes.size / 2))
+
+            // Hold delayedScope busy while write and immediate disconnect happen
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            delayedScope.launch { gate.await() }
+            controller.callbacks.single().onCharacteristicWriteReceived(remote, 99, charUuid, false, true, 0, part0)
+            controller.callbacks.single().onPeerDisconnected(remote)
+            gate.complete(Unit)
+
+            withTimeout(3_000L) {
+                while (controller.responses.none { it.requestId == 99 }) {
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+            assertEquals(BluetoothGatt.GATT_FAILURE, controller.responses.first { it.requestId == 99 }.status)
+            assertEquals(0, reassembler.activeSessionCount())
+            receiver.stop()
+            delayedScope.cancel()
+        } finally {
+            delayedDispatcher.close()
+            executor.shutdownNow()
+        }
     }
 
     private fun prepareReadyDevice() {

@@ -321,4 +321,23 @@ class BleScannerTest {
         assertTrue(result is BleScanner.StartResult.Failed)
         assertEquals(0, controller.startCalls)
     }
+
+    @Test
+    fun start_whenBluetoothDisabled_returnsBluetoothDisabled_andPeerIdNeverExposesMac() {
+        enableBleHardware()
+        grantBlePermissions()
+
+        val controller = FakeController()
+        val scanner = scanner(controller)
+        assertEquals(BleScanner.StartResult.BluetoothDisabled, scanner.start(RecordingListener()))
+
+        enableBluetooth()
+        val listener = RecordingListener()
+        assertEquals(BleScanner.StartResult.Started, scanner.start(listener))
+        val mac = "DE:AD:BE:EF:12:34"
+        controller.emit(0, device(mac), -50, 123L)
+        assertEquals(1, listener.peers.size)
+        assertFalse(listener.peers.single().peerId.contains("DE:AD", ignoreCase = true))
+        assertFalse(listener.peers.single().peerId.contains("12:34"))
+    }
 }

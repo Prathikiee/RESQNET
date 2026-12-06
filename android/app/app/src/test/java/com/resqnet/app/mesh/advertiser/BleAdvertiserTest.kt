@@ -310,4 +310,18 @@ class BleAdvertiserTest {
         assertFalse(advertiser.isAdvertising())
         assertEquals(2, controller.stopCalls)
     }
+
+    @Test
+    fun start_whenBluetoothDisabled_returnsBluetoothDisabled() {
+        enableBleHardware()
+        grantBlePermissions()
+
+        val controller = FakeController()
+        val advertiser = advertiser(controller)
+
+        val result = advertiser.start(RecordingListener())
+
+        assertEquals(BleAdvertiser.StartResult.BluetoothDisabled, result)
+        assertEquals(0, controller.startCalls)
+    }
 }

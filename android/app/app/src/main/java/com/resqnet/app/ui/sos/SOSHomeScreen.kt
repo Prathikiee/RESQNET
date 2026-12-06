@@ -51,6 +51,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.resqnet.app.domain.sos.LocationPermissionStatus
+import com.resqnet.app.ui.mesh.MeshPermissionUiState
+import com.resqnet.app.ui.mesh.MeshStatusAndPermissionsCard
 import com.resqnet.app.ui.sos.components.EmergencyCard
 import com.resqnet.app.ui.sos.components.LocationStatusCard
 import com.resqnet.app.ui.sos.components.SosConfirmationCard
@@ -66,6 +68,11 @@ fun SOSHomeScreen(
     modifier: Modifier = Modifier,
     onRequestLocationPermissions: (() -> Unit)? = null,
     onOpenAppSettings: (() -> Unit)? = null,
+    meshUiState: MeshPermissionUiState? = null,
+    onToggleBleTransport: ((Boolean) -> Unit)? = null,
+    onToggleWifiDirectTransport: ((Boolean) -> Unit)? = null,
+    onRequestMeshPermissions: (() -> Unit)? = null,
+    onOpenMeshSettings: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
@@ -323,6 +330,18 @@ fun SOSHomeScreen(
                     onCancel = {
                         viewModel.onCancelSos()
                     }
+                )
+            }
+
+            if (meshUiState != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+
+                MeshStatusAndPermissionsCard(
+                    state = meshUiState,
+                    onToggleBle = { enabled -> onToggleBleTransport?.invoke(enabled) },
+                    onToggleWifiDirect = { enabled -> onToggleWifiDirectTransport?.invoke(enabled) },
+                    onRequestPermissions = { onRequestMeshPermissions?.invoke() },
+                    onOpenAppSettings = { onOpenMeshSettings?.invoke() },
                 )
             }
 

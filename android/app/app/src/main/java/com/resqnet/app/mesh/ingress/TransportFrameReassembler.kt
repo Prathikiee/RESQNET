@@ -177,6 +177,7 @@ class TransportFrameReassembler(
         }
 
         val chunkPayload = rawFrame.copyOfRange(TransportFrameHeader.HEADER_SIZE_BYTES, rawFrame.size)
+        val now = currentTimeMillis()
         if (totalChunks == 1) {
             if (chunkPayload.size != totalLength) {
                 return FrameProcessResult.Rejected(
@@ -185,12 +186,12 @@ class TransportFrameReassembler(
                 )
             }
             synchronized(lock) {
+                purgeExpiredLocked(now)
                 sessions.remove(peerSessionKey)
             }
             return FrameProcessResult.CompleteMessage(chunkPayload)
         }
 
-        val now = currentTimeMillis()
         return synchronized(lock) {
             purgeExpiredLocked(now)
 
@@ -235,16 +236,20 @@ class TransportFrameReassembler(
                 )
             }
 
-            if (session.accumulatedBytes + chunkPayload.size > session.totalLength) {
+            val nextAccumulatedBytes = session.accumulatedBytes + chunkPayload.size
+            val nextChunkCount = session.chunks.size + 1
+            val remainingChunks = session.totalChunks - nextChunkCount
+            val remainingBytes = session.totalLength - nextAccumulatedBytes
+            if (nextAccumulatedBytes > session.totalLength || remainingBytes < remainingChunks) {
                 sessions.remove(peerSessionKey)
                 return@synchronized FrameProcessResult.Rejected(
                     code = FrameRejectionCode.REASSEMBLY_LENGTH_MISMATCH,
-                    safeReason = "Accumulated chunk payload exceeds declared totalLength",
+                    safeReason = "Accumulated chunk payload incompatible with declared totalLength and chunk count",
                 )
             }
 
             session.chunks[chunkIndex] = chunkPayload
-            session.accumulatedBytes += chunkPayload.size
+            session.accumulatedBytes = nextAccumulatedBytes
 
             if (session.chunks.size < session.totalChunks) {
                 return@synchronized FrameProcessResult.AwaitingMoreChunks(
@@ -311,6 +316,26 @@ class TransportFrameReassembler(
  */
 object TransportFrameChunker {
     const val DEFAULT_MAX_FRAME_BYTES: Int = 512
+    const val DEFAULT_ATT_HEADER_BYTES: Int = 3
+    const val MIN_FRAME_BYTES: Int = TransportFrameHeader.HEADER_SIZE_BYTES + 1
+
+    /**
+     * Computes the maximum bounded transport frame size that fits inside a single ATT write
+     * under [attMtu], clamped to [configuredMaxFrameBytes].
+     */
+    fun maxFrameBytesForAttMtu(
+        attMtu: Int,
+        configuredMaxFrameBytes: Int = DEFAULT_MAX_FRAME_BYTES,
+        attHeaderBytes: Int = DEFAULT_ATT_HEADER_BYTES,
+    ): Int {
+        require(attMtu >= MIN_FRAME_BYTES + attHeaderBytes) {
+            "attMtu ($attMtu) is too small to carry a $MIN_FRAME_BYTES-byte transport frame"
+        }
+        require(configuredMaxFrameBytes >= MIN_FRAME_BYTES) {
+            "configuredMaxFrameBytes ($configuredMaxFrameBytes) must be >= $MIN_FRAME_BYTES"
+        }
+        return minOf(configuredMaxFrameBytes, attMtu - attHeaderBytes)
+    }
 
     fun chunkEnvelope(
         rawEnvelopeBytes: ByteArray,
