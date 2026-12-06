@@ -483,7 +483,7 @@ class DtnPersistenceInstrumentedTest {
 
     private fun openTempDatabase(dbName: String): DtnDatabase {
         val db = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-            .addMigrations(DtnDatabase.MIGRATION_1_2)
+            .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
             .build()
         trackedDatabases += db
         return db

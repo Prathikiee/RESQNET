@@ -10,8 +10,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DtnEnvelopeEntity::class,
         DtnDedupEntity::class,
     ],
-    version = 2,
-    exportSchema = false,
+    version = 3,
+    exportSchema = true,
 )
 abstract class DtnDatabase : RoomDatabase() {
     abstract fun envelopeDao(): DtnEnvelopeDao
@@ -21,6 +21,13 @@ abstract class DtnDatabase : RoomDatabase() {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE dtn_envelopes ADD COLUMN next_retry_time INTEGER DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE dtn_envelopes ADD COLUMN recipient_key_id TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE dtn_envelopes ADD COLUMN encapsulated_dek BLOB DEFAULT NULL")
             }
         }
     }

@@ -12,6 +12,7 @@ import com.resqnet.app.security.crypto.TinkEd25519SignatureVerifier
 import com.resqnet.app.security.crypto.TinkEd25519Support
 import com.resqnet.app.security.crypto.TinkHpkeDekCipher
 import com.resqnet.app.security.failure.AuthenticationFailure
+import com.resqnet.app.security.failure.AuthorizationFailure
 import com.resqnet.app.security.failure.ReplayFailure
 import com.resqnet.app.security.failure.SecurityFailureCode
 import com.resqnet.app.security.failure.SecurityOutcome
@@ -35,10 +36,13 @@ import com.resqnet.app.security.replay.ReplayStoreRecordOutcome
 import com.resqnet.app.security.trust.DefaultSenderTrustEvaluator
 import com.resqnet.app.security.trust.SecurityOperation
 import com.resqnet.app.security.trust.SenderCategory
+import com.resqnet.app.security.verification.AuthorizationOutcome
 import com.resqnet.app.security.verification.PayloadDecryptionOutcome
 import com.resqnet.app.security.verification.ReplayOutcome
 import com.resqnet.app.security.verification.SecurityVerificationCoordinator
+import com.resqnet.app.security.verification.SecurityVerificationOutcome
 import com.resqnet.app.security.verification.SecurityVerificationRequest
+import com.resqnet.app.security.verification.SignatureOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -90,7 +94,7 @@ class SecurityIntegrationContractsTest {
             assertEquals(SecurityUiMessageCode.NONE, firstDecision.securityReport.uiMessageCode)
             assertNull(firstDecision.securityReport.suggestedFailureDeliveryState)
 
-            // RelayVerificationDecision forbids ALLOW_CIPHERTEXT_FORWARD if payload decryption occurred
+            // RelayVerificationDecision forbids ALLOW_CIPHERTEXT_FORWARD if payload decryption occurred or auth was NOT_EVALUATED
             var invariantRejectedDecryptedRelay = false
             try {
                 RelayVerificationDecision(
@@ -106,6 +110,36 @@ class SecurityIntegrationContractsTest {
                 invariantRejectedDecryptedRelay = true
             }
             assertTrue(invariantRejectedDecryptedRelay)
+
+            var invariantRejectedNotEvaluatedRelay = false
+            try {
+                RelayVerificationDecision(
+                    messageId = "mesh-msg-1",
+                    requestedOperation = SecurityOperation.SEND_SOS,
+                    verificationOutcome = firstDecision.verificationOutcome.copy(
+                        authorizationOutcome = AuthorizationOutcome.NOT_EVALUATED,
+                    ),
+                    forwardingDisposition = RelayForwardingDisposition.ALLOW_CIPHERTEXT_FORWARD,
+                    securityReport = firstDecision.securityReport,
+                )
+            } catch (_: IllegalArgumentException) {
+                invariantRejectedNotEvaluatedRelay = true
+            }
+            assertTrue(invariantRejectedNotEvaluatedRelay)
+
+            var invariantRejectedBlankIdRelay = false
+            try {
+                RelayVerificationDecision(
+                    messageId = "   ",
+                    requestedOperation = SecurityOperation.SEND_SOS,
+                    verificationOutcome = firstDecision.verificationOutcome,
+                    forwardingDisposition = RelayForwardingDisposition.ALLOW_CIPHERTEXT_FORWARD,
+                    securityReport = firstDecision.securityReport,
+                )
+            } catch (_: IllegalArgumentException) {
+                invariantRejectedBlankIdRelay = true
+            }
+            assertTrue(invariantRejectedBlankIdRelay)
 
             // Replayed frame -> rejected for relay forwarding
             val replayDecision = meshPort.verifyIncomingForRelay(requestWithReplay)
@@ -594,6 +628,111 @@ class SecurityIntegrationContractsTest {
         )
         assertEquals(SecurityUiMessageCode.INVALID_INPUT_OR_SIGNATURE, badSigReport.uiMessageCode)
         assertEquals(SosDeliveryState.REJECTED_OR_FAILED, badSigReport.suggestedFailureDeliveryState)
+    }
+
+    @Test
+    fun gatewayDecryptionModelsEnforceSecurityInvariantsOnDirectConstructionAndStage5Failure() = runBlocking {
+        val validOutcome = SecurityVerificationOutcome(
+            signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
+            authorizationOutcome = AuthorizationOutcome.SENDER_AUTHORIZED,
+            payloadDecryptionOutcome = PayloadDecryptionOutcome.DECRYPTED_SUCCESS,
+            replayOutcome = ReplayOutcome.CLEAR,
+            senderCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            failure = null,
+        )
+        val report = SecurityFailureSanitizer.toReport(validOutcome)
+
+        // GatewayDecryptionOutcome.Decrypted.fromCopy must reject unverified, unauthorized, non-clear, or non-decrypted outcomes
+        val invalidOutcomes = listOf(
+            validOutcome.copy(
+                signatureOutcome = SignatureOutcome.UNVERIFIED,
+                authorizationOutcome = AuthorizationOutcome.NOT_EVALUATED,
+                payloadDecryptionOutcome = PayloadDecryptionOutcome.NOT_ATTEMPTED,
+            ),
+            validOutcome.copy(
+                authorizationOutcome = AuthorizationOutcome.NOT_EVALUATED,
+                payloadDecryptionOutcome = PayloadDecryptionOutcome.NOT_ATTEMPTED,
+            ),
+            validOutcome.copy(
+                replayOutcome = ReplayOutcome.NOT_CHECKED,
+            ),
+            validOutcome.copy(
+                payloadDecryptionOutcome = PayloadDecryptionOutcome.NOT_ATTEMPTED,
+            ),
+        )
+        for (badOutcome in invalidOutcomes) {
+            var rejected = false
+            try {
+                GatewayDecryptionOutcome.Decrypted.fromCopy(
+                    plaintext = byteArrayOf(1, 2, 3),
+                    verificationOutcome = badOutcome,
+                    securityReport = report,
+                )
+            } catch (_: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue("Expected Decrypted.fromCopy to reject $badOutcome", rejected)
+        }
+
+        // GatewayDecryptionOutcome.Rejected must reject DECRYPTED_SUCCESS
+        var rejectedSuccessClaim = false
+        try {
+            GatewayDecryptionOutcome.Rejected(validOutcome, report)
+        } catch (_: IllegalArgumentException) {
+            rejectedSuccessClaim = true
+        }
+        assertTrue(rejectedSuccessClaim)
+
+        // CoordinatorGatewayDecryptionPort normalizes unexpected Stage 5 HPKE failure categories cleanly
+        val signingKeyPair = TinkEd25519Support.generateRawKeyPair()
+        try {
+            val pub = SigningPublicKey(signingKeyPair.rawPublicKeyBytes)
+            val signed = "GW-STAGE5-NORM".encodeToByteArray()
+            val sig = SignatureBytes(
+                TinkEd25519Support.signRaw(signingKeyPair.privateSeedBytes, signingKeyPair.rawPublicKeyBytes, signed),
+            )
+            val coordinator = SecurityVerificationCoordinator(
+                signatureVerifier = verifier,
+                senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                replayDetector = DefaultReplayDetector(InMemoryReplayRecordStore(), currentTimeMillis = { 50_000L }),
+            )
+            val oddHpkeCipher = object : com.resqnet.app.security.crypto.HpkeDekCipher {
+                override suspend fun encapsulateDek(
+                    recipientPublicKey: com.resqnet.app.security.key.EncryptionPublicKey,
+                    dek: SecretKeyMaterial,
+                    contextInfo: ByteArray?,
+                ) = throw AssertionError("Unused")
+
+                override suspend fun decapsulateDek(
+                    recipientKey: DecryptionKeyHandle,
+                    encapsulatedDek: HpkeEncapsulatedDek,
+                    contextInfo: ByteArray?,
+                ): SecurityOutcome<SecretKeyMaterial> = SecurityOutcome.Failure(
+                    AuthorizationFailure(SecurityFailureCode.UNAUTHORIZED_SENDER, "Unexpected category"),
+                )
+            }
+            val result = CoordinatorGatewayDecryptionPort(coordinator, oddHpkeCipher, TinkAesGcmPayloadCipher())
+                .verifyAndDecrypt(
+                    GatewayDecryptionRequest(
+                        verificationRequest = SecurityVerificationRequest(
+                            senderPublicKey = pub,
+                            canonicalPayload = signed,
+                            signature = sig,
+                            claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+                            requestedOperation = SecurityOperation.SEND_SOS,
+                            replayCheckRequest = ReplayCheckRequest("gw-norm-1", 49_000L, 120_000L),
+                        ),
+                        decryptionKey = DecryptionKeyHandle(KeyAlias("gw.norm")),
+                        encapsulatedDek = HpkeEncapsulatedDek(ByteArray(80) { 0x11 }),
+                        sealedPayload = AesGcmSealedPayload(ByteArray(12) { 1 }, ByteArray(16) { 2 }, ByteArray(16) { 3 }),
+                    ),
+                )
+            assertTrue(result is GatewayDecryptionOutcome.Rejected)
+            assertEquals(PayloadDecryptionOutcome.DECRYPTION_FAILED, result.verificationOutcome.payloadDecryptionOutcome)
+            assertEquals(SecurityFailureCode.DECRYPTION_FAILED, result.verificationOutcome.failure?.code)
+        } finally {
+            signingKeyPair.privateSeedBytes.fill(0)
+        }
     }
 
     /**

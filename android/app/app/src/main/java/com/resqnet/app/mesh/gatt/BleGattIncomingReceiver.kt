@@ -1,0 +1,557 @@
+package com.resqnet.app.mesh.gatt
+
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.os.Build
+import com.resqnet.app.mesh.adapter.BleAdapterManager
+import com.resqnet.app.mesh.ingress.MeshIngressOutcome
+import com.resqnet.app.mesh.ingress.MeshToDtnIngressBridge
+import com.resqnet.app.mesh.permissions.BlePermissionManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+internal class BleGattUnavailableException :
+    Exception("Bluetooth LE GATT server is unavailable")
+
+/**
+ * Abstraction around Android [BluetoothGattServer] lifecycle and characteristic write callbacks
+ * so GATT receive orchestration can be tested without hardware radios.
+ */
+internal interface BleGattServerController {
+
+    interface Callback {
+        fun onStarted()
+        fun onStartFailed(errorCode: Int)
+        fun onPeerConnected(device: BluetoothDevice)
+        fun onPeerDisconnected(device: BluetoothDevice)
+        fun onCharacteristicWriteReceived(
+            device: BluetoothDevice,
+            requestId: Int,
+            characteristicUuid: UUID,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray,
+        )
+    }
+
+    fun start(
+        serviceUuid: UUID,
+        incomingCharacteristicUuid: UUID,
+        callback: Callback,
+    )
+
+    fun sendResponse(
+        device: BluetoothDevice,
+        requestId: Int,
+        status: Int,
+        offset: Int,
+        value: ByteArray?,
+    )
+
+    fun stop(callback: Callback)
+}
+
+internal class AndroidBleGattServerController(
+    context: Context,
+) : BleGattServerController {
+
+    private val appContext = context.applicationContext
+    private val lock = Any()
+
+    private data class ActiveServer(
+        val gattServer: BluetoothGattServer,
+        val callback: BleGattServerController.Callback,
+    )
+
+    private var activeServer: ActiveServer? = null
+
+    override fun start(
+        serviceUuid: UUID,
+        incomingCharacteristicUuid: UUID,
+        callback: BleGattServerController.Callback,
+    ) {
+        val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
+            ?: throw BleGattUnavailableException()
+
+        val gattCallback = object : BluetoothGattServerCallback() {
+            override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    callback.onStarted()
+                } else {
+                    callback.onStartFailed(status)
+                }
+            }
+
+            override fun onConnectionStateChange(
+                device: BluetoothDevice,
+                status: Int,
+                newState: Int,
+            ) {
+                when (newState) {
+                    BluetoothProfile.STATE_CONNECTED -> callback.onPeerConnected(device)
+                    BluetoothProfile.STATE_DISCONNECTED -> callback.onPeerDisconnected(device)
+                }
+            }
+
+            override fun onCharacteristicWriteRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                characteristic: BluetoothGattCharacteristic,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray?,
+            ) {
+                callback.onCharacteristicWriteReceived(
+                    device = device,
+                    requestId = requestId,
+                    characteristicUuid = characteristic.uuid,
+                    preparedWrite = preparedWrite,
+                    responseNeeded = responseNeeded,
+                    offset = offset,
+                    value = value?.copyOf() ?: ByteArray(0),
+                )
+            }
+        }
+
+        synchronized(lock) {
+            check(activeServer == null) {
+                "A BLE GATT incoming server is already active"
+            }
+
+            val gattServer = bluetoothManager.openGattServer(appContext, gattCallback)
+                ?: throw BleGattUnavailableException()
+
+            val service = BluetoothGattService(
+                serviceUuid,
+                BluetoothGattService.SERVICE_TYPE_PRIMARY,
+            ).apply {
+                addCharacteristic(
+                    BluetoothGattCharacteristic(
+                        incomingCharacteristicUuid,
+                        BluetoothGattCharacteristic.PROPERTY_WRITE or
+                            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                        BluetoothGattCharacteristic.PERMISSION_WRITE,
+                    ),
+                )
+            }
+
+            activeServer = ActiveServer(gattServer = gattServer, callback = callback)
+            val added = try {
+                gattServer.addService(service)
+            } catch (exception: Exception) {
+                activeServer = null
+                try {
+                    gattServer.close()
+                } catch (_: SecurityException) {
+                }
+                throw exception
+            }
+            if (!added) {
+                activeServer = null
+                try {
+                    gattServer.close()
+                } catch (_: SecurityException) {
+                }
+                throw BleGattUnavailableException()
+            }
+        }
+    }
+
+    override fun sendResponse(
+        device: BluetoothDevice,
+        requestId: Int,
+        status: Int,
+        offset: Int,
+        value: ByteArray?,
+    ) {
+        val server = synchronized(lock) { activeServer?.gattServer } ?: return
+        try {
+            server.sendResponse(device, requestId, status, offset, value)
+        } catch (_: SecurityException) {
+        } catch (_: IllegalStateException) {
+        }
+    }
+
+    override fun stop(callback: BleGattServerController.Callback) {
+        val current = synchronized(lock) {
+            val active = activeServer
+            if (active?.callback !== callback) {
+                null
+            } else {
+                activeServer = null
+                active
+            }
+        } ?: return
+
+        try {
+            current.gattServer.clearServices()
+        } catch (_: SecurityException) {
+        }
+        try {
+            current.gattServer.close()
+        } catch (_: SecurityException) {
+        }
+    }
+}
+
+/**
+ * BLE GATT receive host forwarding incoming characteristic writes into [MeshToDtnIngressBridge]
+ * off the main/Binder thread.
+ *
+ * Note: `serviceUuid` and `incomingCharacteristicUuid` must be passed explicitly once the team
+ * approves GATT UUIDs and packet limits (`DEC-06`, `DEC-07`). Static MAC addresses are mapped
+ * strictly internally to ephemeral per-connection session keys and are never exposed or treated as
+ * sender authentication.
+ */
+class BleGattIncomingReceiver internal constructor(
+    private val serviceUuid: UUID,
+    private val incomingCharacteristicUuid: UUID,
+    private val ingressBridge: MeshToDtnIngressBridge,
+    private val adapterManager: BleAdapterManager,
+    private val gattController: BleGattServerController,
+    private val coroutineScope: CoroutineScope,
+    private val maxWriteChunkBytes: Int = DEFAULT_MAX_WRITE_CHUNK_BYTES,
+) {
+    constructor(
+        context: Context,
+        serviceUuid: UUID,
+        incomingCharacteristicUuid: UUID,
+        ingressBridge: MeshToDtnIngressBridge,
+        coroutineScope: CoroutineScope,
+        adapterManager: BleAdapterManager = BleAdapterManager(context),
+        maxWriteChunkBytes: Int = DEFAULT_MAX_WRITE_CHUNK_BYTES,
+    ) : this(
+        serviceUuid = serviceUuid,
+        incomingCharacteristicUuid = incomingCharacteristicUuid,
+        ingressBridge = ingressBridge,
+        adapterManager = adapterManager,
+        gattController = AndroidBleGattServerController(context),
+        coroutineScope = coroutineScope,
+        maxWriteChunkBytes = maxWriteChunkBytes,
+    )
+
+    init {
+        require(serviceUuid != incomingCharacteristicUuid) {
+            "GATT serviceUuid and incomingCharacteristicUuid must differ"
+        }
+        require(maxWriteChunkBytes > 0) { "maxWriteChunkBytes must be > 0" }
+    }
+
+    sealed class StartResult {
+        object Starting : StartResult()
+        object AlreadyRunning : StartResult()
+        object Unsupported : StartResult()
+        object BluetoothDisabled : StartResult()
+        object GattUnavailable : StartResult()
+
+        data class PermissionRequired(
+            val missingPermissions: List<String>,
+        ) : StartResult()
+
+        data class Failed(
+            val cause: Exception,
+        ) : StartResult()
+    }
+
+    interface Listener {
+        fun onGattServerStarted()
+        fun onGattServerFailed(errorCode: Int)
+        fun onEnvelopeIngested(outcome: MeshIngressOutcome)
+    }
+
+    private enum class State {
+        STOPPED,
+        STARTING,
+        RUNNING,
+    }
+
+    private data class ServerSession(
+        val id: Long,
+        val listener: Listener,
+        val callback: BleGattServerController.Callback,
+        val ephemeralSessionsByAddress: MutableMap<String, String> = HashMap(),
+    )
+
+    private val lock = Any()
+    private val operationLock = Any()
+
+    private var nextSessionId = 1L
+    private var activeSession: ServerSession? = null
+    private var state = State.STOPPED
+
+    fun isRunning(): Boolean = synchronized(lock) { state == State.RUNNING }
+
+    fun isStarting(): Boolean = synchronized(lock) { state == State.STARTING }
+
+    fun start(
+        listener: Listener,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): StartResult = synchronized(operationLock) {
+        if (synchronized(lock) { state != State.STOPPED }) {
+            return@synchronized StartResult.AlreadyRunning
+        }
+
+        val status = adapterManager.getStatus(
+            capabilities = setOf(BlePermissionManager.Capability.CONNECT),
+            sdkInt = sdkInt,
+        )
+        when (status.state) {
+            BleAdapterManager.State.UNSUPPORTED -> return@synchronized StartResult.Unsupported
+            BleAdapterManager.State.PERMISSION_REQUIRED -> return@synchronized StartResult.PermissionRequired(
+                status.missingPermissions,
+            )
+            BleAdapterManager.State.BLUETOOTH_DISABLED -> return@synchronized StartResult.BluetoothDisabled
+            BleAdapterManager.State.READY -> Unit
+        }
+
+        lateinit var session: ServerSession
+        val callback = object : BleGattServerController.Callback {
+            override fun onStarted() {
+                val activeListener = synchronized(lock) {
+                    val current = activeSession
+                    if (current == null || current.id != session.id || state != State.STARTING) {
+                        null
+                    } else {
+                        state = State.RUNNING
+                        current.listener
+                    }
+                } ?: return
+                activeListener.onGattServerStarted()
+            }
+
+            override fun onStartFailed(errorCode: Int) {
+                val activeListener = synchronized(lock) {
+                    val current = activeSession
+                    if (current == null || current.id != session.id) {
+                        null
+                    } else {
+                        activeSession = null
+                        state = State.STOPPED
+                        current.listener
+                    }
+                } ?: return
+                activeListener.onGattServerFailed(errorCode)
+            }
+
+            override fun onPeerConnected(device: BluetoothDevice) {
+                getOrCreateEphemeralSessionKey(session.id, device)
+            }
+
+            override fun onPeerDisconnected(device: BluetoothDevice) {
+                val disconnectedKey = removeEphemeralSessionKey(session.id, device) ?: return
+                ingressBridge.onPeerDisconnected(disconnectedKey)
+            }
+
+            override fun onCharacteristicWriteReceived(
+                device: BluetoothDevice,
+                requestId: Int,
+                characteristicUuid: UUID,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray,
+            ) {
+                handleIncomingWrite(
+                    sessionId = session.id,
+                    device = device,
+                    requestId = requestId,
+                    characteristicUuid = characteristicUuid,
+                    preparedWrite = preparedWrite,
+                    responseNeeded = responseNeeded,
+                    offset = offset,
+                    value = value,
+                )
+            }
+        }
+
+        session = synchronized(lock) {
+            val newSession = ServerSession(
+                id = nextSessionId++,
+                listener = listener,
+                callback = callback,
+            )
+            activeSession = newSession
+            state = State.STARTING
+            newSession
+        }
+
+        return@synchronized try {
+            gattController.start(
+                serviceUuid = serviceUuid,
+                incomingCharacteristicUuid = incomingCharacteristicUuid,
+                callback = callback,
+            )
+            StartResult.Starting
+        } catch (_: SecurityException) {
+            clearSession(session.id)
+            StartResult.PermissionRequired(emptyList())
+        } catch (_: BleGattUnavailableException) {
+            clearSession(session.id)
+            StartResult.GattUnavailable
+        } catch (exception: Exception) {
+            clearSession(session.id)
+            StartResult.Failed(exception)
+        }
+    }
+
+    fun stop(): Boolean = synchronized(operationLock) {
+        val disconnectedKeys: List<String>
+        val session = synchronized(lock) {
+            val current = activeSession
+            if (current == null) {
+                disconnectedKeys = emptyList()
+                null
+            } else {
+                disconnectedKeys = current.ephemeralSessionsByAddress.values.toList()
+                current.ephemeralSessionsByAddress.clear()
+                activeSession = null
+                state = State.STOPPED
+                current
+            }
+        } ?: return@synchronized false
+
+        disconnectedKeys.forEach { sessionKey ->
+            ingressBridge.onPeerDisconnected(sessionKey)
+        }
+
+        return@synchronized try {
+            gattController.stop(session.callback)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
+    private fun handleIncomingWrite(
+        sessionId: Long,
+        device: BluetoothDevice,
+        requestId: Int,
+        characteristicUuid: UUID,
+        preparedWrite: Boolean,
+        responseNeeded: Boolean,
+        offset: Int,
+        value: ByteArray,
+    ) {
+        val currentSession = synchronized(lock) {
+            activeSession?.takeIf { it.id == sessionId }
+        }
+        if (currentSession == null) {
+            if (responseNeeded) {
+                gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+            }
+            return
+        }
+
+        if (characteristicUuid != incomingCharacteristicUuid) {
+            if (responseNeeded) {
+                gattController.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+            }
+            return
+        }
+        if (preparedWrite || offset != 0) {
+            if (responseNeeded) {
+                gattController.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+            }
+            return
+        }
+        if (value.isEmpty() || value.size > maxWriteChunkBytes) {
+            if (responseNeeded) {
+                gattController.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, offset, null)
+            }
+            return
+        }
+
+        val sessionKey = getOrCreateEphemeralSessionKey(sessionId, device)
+            ?: run {
+                if (responseNeeded) {
+                    gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+                }
+                return
+            }
+
+        val payloadCopy = value.copyOf()
+        coroutineScope.launch {
+            var responseSent = false
+            try {
+                val outcome = ingressBridge.onIncomingFrameChunk(sessionKey, payloadCopy)
+                if (responseNeeded) {
+                    val status = when (outcome) {
+                        is MeshIngressOutcome.AwaitingMoreChunks,
+                        is MeshIngressOutcome.Enqueued,
+                        -> BluetoothGatt.GATT_SUCCESS
+
+                        is MeshIngressOutcome.Rejected,
+                        is MeshIngressOutcome.Failed,
+                        -> BluetoothGatt.GATT_FAILURE
+                    }
+                    gattController.sendResponse(device, requestId, status, 0, null)
+                    responseSent = true
+                }
+                val listener = synchronized(lock) {
+                    activeSession?.takeIf { it.id == sessionId }?.listener
+                }
+                listener?.onEnvelopeIngested(outcome)
+            } catch (cancelled: CancellationException) {
+                if (responseNeeded && !responseSent) {
+                    gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                }
+                throw cancelled
+            }
+        }
+    }
+
+    private fun getOrCreateEphemeralSessionKey(
+        sessionId: Long,
+        device: BluetoothDevice,
+    ): String? = synchronized(lock) {
+        val current = activeSession?.takeIf { it.id == sessionId } ?: return@synchronized null
+        val address = try {
+            device.address
+        } catch (_: SecurityException) {
+            return@synchronized null
+        } ?: return@synchronized null
+        current.ephemeralSessionsByAddress.getOrPut(address) {
+            UUID.randomUUID().toString()
+        }
+    }
+
+    private fun removeEphemeralSessionKey(
+        sessionId: Long,
+        device: BluetoothDevice,
+    ): String? = synchronized(lock) {
+        val current = activeSession?.takeIf { it.id == sessionId } ?: return@synchronized null
+        val address = try {
+            device.address
+        } catch (_: SecurityException) {
+            return@synchronized null
+        } ?: return@synchronized null
+        current.ephemeralSessionsByAddress.remove(address)
+    }
+
+    private fun clearSession(sessionId: Long) {
+        synchronized(lock) {
+            if (activeSession?.id == sessionId) {
+                activeSession?.ephemeralSessionsByAddress?.clear()
+                activeSession = null
+                state = State.STOPPED
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_WRITE_CHUNK_BYTES: Int = 512
+    }
+}

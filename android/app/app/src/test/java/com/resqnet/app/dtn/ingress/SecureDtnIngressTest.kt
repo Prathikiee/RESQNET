@@ -270,7 +270,7 @@ class SecureDtnIngressTest {
         var db2: DtnDatabase? = null
         try {
             db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .allowMainThreadQueries()
                 .build()
             val ingress1 = SecureDtnIngress(
@@ -291,7 +291,7 @@ class SecureDtnIngressTest {
             db1 = null
 
             db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .allowMainThreadQueries()
                 .build()
             val ingress2 = SecureDtnIngress(

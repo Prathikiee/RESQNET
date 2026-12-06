@@ -6,6 +6,7 @@ import com.resqnet.app.security.failure.SecurityFailure
 import com.resqnet.app.security.failure.SecurityFailureCategory
 import com.resqnet.app.security.failure.SecurityFailureCode
 import com.resqnet.app.security.failure.SecurityOutcome
+import kotlinx.coroutines.CancellationException
 
 /**
  * Policy-independent [SenderTrustEvaluator] enforcing RESQNET's DEC-01 trust invariants:
@@ -37,7 +38,20 @@ class DefaultSenderTrustEvaluator(
             )
         }
 
-        val revocationOutcome = revocationChecker.checkPublicKeyRevocation(request.senderPublicKey)
+        val revocationOutcome = try {
+            revocationChecker.checkPublicKeyRevocation(request.senderPublicKey)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return denied(
+                resolvedCategory = SenderCategory.UNKNOWN,
+                requestedOperation = request.requestedOperation,
+                failure = AuthorizationFailure(
+                    code = SecurityFailureCode.UNAUTHORIZED_SENDER,
+                    safeMessage = "Offline revocation check failed",
+                ),
+            )
+        }
         if (revocationOutcome.status == RevocationCheckStatus.REVOKED) {
             return denied(
                 resolvedCategory = SenderCategory.UNKNOWN,
@@ -50,7 +64,20 @@ class DefaultSenderTrustEvaluator(
             )
         }
 
-        val bindingOutcome = keyBindingResolver?.resolveBinding(request.senderPublicKey)
+        val bindingOutcome = try {
+            keyBindingResolver?.resolveBinding(request.senderPublicKey)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return denied(
+                resolvedCategory = SenderCategory.UNKNOWN,
+                requestedOperation = request.requestedOperation,
+                failure = AuthorizationFailure(
+                    code = SecurityFailureCode.UNAUTHORIZED_SENDER,
+                    safeMessage = "Sender key binding check failed",
+                ),
+            )
+        }
         if (bindingOutcome is SecurityOutcome.Failure) {
             return denied(
                 resolvedCategory = SenderCategory.UNKNOWN,
@@ -171,6 +198,17 @@ class DefaultSenderTrustEvaluator(
                 senderPublicKey = request.senderPublicKey,
                 rawCredentialEvidence = evidence,
                 requestedOperation = request.requestedOperation,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return denied(
+                resolvedCategory = SenderCategory.UNKNOWN,
+                requestedOperation = request.requestedOperation,
+                failure = AuthorizationFailure(
+                    code = SecurityFailureCode.UNAUTHORIZED_SENDER,
+                    safeMessage = "Responder credential validation failed",
+                ),
             )
         } finally {
             evidence?.fill(0)

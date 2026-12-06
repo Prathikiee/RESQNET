@@ -6,6 +6,7 @@ import com.resqnet.app.security.failure.AuthenticationFailure
 import com.resqnet.app.security.failure.AuthorizationFailure
 import com.resqnet.app.security.failure.SecurityFailureCode
 import com.resqnet.app.security.key.SigningPublicKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -217,6 +218,51 @@ class DefaultSenderTrustEvaluatorTest {
         assertEquals(AuthorizationStatus.AUTHORIZED, boundCitizen.status)
         assertEquals(SenderCategory.REGISTERED_CITIZEN, boundCitizen.resolvedCategory)
         assertFalse(boundCitizen.responderPrivilegesGranted)
+    }
+
+    @Test
+    fun trustProviderExceptionsFailClosedAndCancellationPropagates() = runBlocking {
+        val sosRequest = SenderAuthorizationRequest(
+            senderPublicKey = publicKey,
+            signatureVerification = validSig,
+            claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            requestedOperation = SecurityOperation.SEND_SOS,
+        )
+
+        val failingRevocationEvaluator = DefaultSenderTrustEvaluator(
+            revocationChecker = object : OfflineRevocationChecker {
+                override suspend fun checkPublicKeyRevocation(publicKey: SigningPublicKey): RevocationCheckOutcome =
+                    throw IllegalStateException("Revocation DB error")
+            },
+        )
+        val revDenied = failingRevocationEvaluator.evaluate(sosRequest)
+        assertEquals(AuthorizationStatus.DENIED, revDenied.status)
+        assertEquals(SecurityFailureCode.UNAUTHORIZED_SENDER, revDenied.failure?.code)
+
+        val cancellingCredentialEvaluator = DefaultSenderTrustEvaluator(
+            credentialValidator = object : ResponderCredentialValidator {
+                override suspend fun validate(
+                    senderPublicKey: SigningPublicKey,
+                    rawCredentialEvidence: ByteArray?,
+                    requestedOperation: SecurityOperation,
+                ): CredentialValidationResult = throw CancellationException("Validator cancelled")
+            },
+        )
+        var cancelledPropagated = false
+        try {
+            cancellingCredentialEvaluator.evaluate(
+                SenderAuthorizationRequest(
+                    senderPublicKey = publicKey,
+                    signatureVerification = validSig,
+                    claimedCategory = SenderCategory.AUTHORIZED_RESPONDER,
+                    requestedOperation = SecurityOperation.RESPONDER_ONLY_OPERATION,
+                    rawCredentialEvidence = "CERT".encodeToByteArray(),
+                ),
+            )
+        } catch (_: CancellationException) {
+            cancelledPropagated = true
+        }
+        assertTrue(cancelledPropagated)
     }
 
     private class AlwaysValidResponderValidator : ResponderCredentialValidator {

@@ -74,6 +74,83 @@ class DtnMigrationTest {
         assertEquals(50000L, cursor.getLong(2))
         assertTrue(cursor.isNull(3)) // next_retry_time is NULL
         cursor.close()
+
+        // Apply migration 2 -> 3 sequentially and verify existing v1 record remains intact with NULL security columns
+        DtnDatabase.MIGRATION_2_3.migrate(supportDb)
+        val cursorV3 = rawDb.rawQuery(
+            "SELECT message_id, recipient_key_id, encapsulated_dek FROM dtn_envelopes WHERE message_id = 'v1-msg-1'",
+            null,
+        )
+        assertNotNull(cursorV3)
+        assertTrue(cursorV3.moveToFirst())
+        assertEquals("v1-msg-1", cursorV3.getString(0))
+        assertTrue(cursorV3.isNull(1))
+        assertTrue(cursorV3.isNull(2))
+        cursorV3.close()
+        rawDb.close()
+    }
+
+    @Test
+    fun testMigration2To3PreservesV2RecordAndAllowsPersistingRecipientKeyIdAndEncapsulatedDek() = runBlocking {
+        val rawDb = android.database.sqlite.SQLiteDatabase.create(null)
+        rawDb.execSQL(
+            """
+            CREATE TABLE dtn_envelopes (
+                message_id TEXT PRIMARY KEY NOT NULL,
+                protocol_version INTEGER NOT NULL,
+                sender_identity TEXT NOT NULL,
+                creation_time INTEGER NOT NULL,
+                ttl_expiry INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                coarse_category INTEGER NOT NULL,
+                location_flag INTEGER NOT NULL,
+                nonce_iv BLOB NOT NULL,
+                auth_tag BLOB NOT NULL,
+                signature BLOB NOT NULL,
+                encrypted_payload BLOB NOT NULL,
+                raw_envelope_bytes BLOB NOT NULL,
+                delivery_state TEXT NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_attempt_time INTEGER NOT NULL DEFAULT 0,
+                next_retry_time INTEGER DEFAULT NULL,
+                created_at_local INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        rawDb.execSQL(
+            """
+            INSERT INTO dtn_envelopes (
+                message_id, protocol_version, sender_identity, creation_time, ttl_expiry,
+                priority, coarse_category, location_flag, nonce_iv, auth_tag, signature,
+                encrypted_payload, raw_envelope_bytes, delivery_state, retry_count, last_attempt_time,
+                next_retry_time, created_at_local
+            ) VALUES (
+                'v2-legacy-1', 1, 'sender-v2', 2000, 60000, 1, 0, 0,
+                X'0102030405060708090A0B0C',
+                X'0102030405060708090A0B0C0D0E0F10',
+                X'0102030405060708',
+                X'01020304',
+                X'01020304',
+                'QUEUED_OFFLINE', 1, 3000, 4500, 2000
+            )
+            """.trimIndent(),
+        )
+        rawDb.version = 2
+
+        val supportDb = SupportSqliteDbWrapper(rawDb)
+        DtnDatabase.MIGRATION_2_3.migrate(supportDb)
+
+        val cursor = rawDb.rawQuery(
+            "SELECT message_id, next_retry_time, recipient_key_id, encapsulated_dek FROM dtn_envelopes WHERE message_id = 'v2-legacy-1'",
+            null,
+        )
+        assertNotNull(cursor)
+        assertTrue(cursor.moveToFirst())
+        assertEquals("v2-legacy-1", cursor.getString(0))
+        assertEquals(4500L, cursor.getLong(1))
+        assertTrue(cursor.isNull(2))
+        assertTrue(cursor.isNull(3))
+        cursor.close()
         rawDb.close()
     }
 }

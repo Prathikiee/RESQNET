@@ -315,6 +315,36 @@ class TinkHpkeDekCipherTest {
         }
     }
 
+    @Test
+    fun recipientKeyRotationReplacesKeyPairAndRejectsOldCiphertexts() = runBlocking {
+        val wrappingProvider = SoftwareAesGcmKeyProtectionProvider()
+        val keyManager = KeystoreProtectedHpkeRecipientKeyManager(wrappingProvider, InMemoryHpkeKeyRecordStore())
+        val hpkeCipher = TinkHpkeDekCipher(keyManager)
+        val handle = DecryptionKeyHandle(KeyAlias("rotate.hpke.key"))
+
+        val firstDesc = (keyManager.getOrCreateRecipientKey(handle) as SecurityOutcome.Success).value
+        val oldEncap = (dekGenerator.generateDek() as SecurityOutcome.Success).value.use { dek ->
+            (hpkeCipher.encapsulateDek(firstDesc.publicKey!!, dek) as SecurityOutcome.Success).value
+        }
+
+        val rotatedDesc = (keyManager.rotateRecipientKey(handle) as SecurityOutcome.Success).value
+        assertFalse(firstDesc.publicKey == rotatedDesc.publicKey)
+
+        // Old ciphertext fails decapsulation after rotation
+        assertAuthMismatch(hpkeCipher.decapsulateDek(handle, oldEncap))
+
+        // New ciphertext sealed to rotated key decapsulates cleanly
+        val expectedDek = (dekGenerator.generateDek() as SecurityOutcome.Success).value
+        val expectedBytes = expectedDek.copyBytes()
+        val newEncap = expectedDek.use { dek ->
+            (hpkeCipher.encapsulateDek(rotatedDesc.publicKey!!, dek) as SecurityOutcome.Success).value
+        }
+        val decapsulated = (hpkeCipher.decapsulateDek(handle, newEncap) as SecurityOutcome.Success).value
+        decapsulated.use { recovered ->
+            assertArrayEquals(expectedBytes, recovered.copyBytes())
+        }
+    }
+
     private fun assertAuthMismatch(outcome: SecurityOutcome<*>) {
         assertTrue(outcome is SecurityOutcome.Failure)
         val failure = (outcome as SecurityOutcome.Failure).failure

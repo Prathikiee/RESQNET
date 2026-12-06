@@ -2,6 +2,45 @@ export type AlertPriority = "Critical" | "High" | "Medium";
 
 export type AlertVerificationStatus = "Verified" | "Pending";
 
+export type DeliveryState =
+  | "READY"
+  | "PREPARING_SOS"
+  | "QUEUED_OFFLINE"
+  | "TRANSMITTING"
+  | "FORWARDED_TO_PEER"
+  | "RECEIVED_BY_GATEWAY"
+  | "DELIVERED_TO_DASHBOARD"
+  | "EXPIRED"
+  | "REJECTED_OR_FAILED";
+
+export type SignatureState =
+  | "UNVERIFIED"
+  | "SIGNATURE_VERIFIED"
+  | "SIGNATURE_INVALID";
+
+export type SenderAuthorizationState =
+  | "UNKNOWN"
+  | "SENDER_AUTHORIZED"
+  | "UNAUTHORIZED_SENDER";
+
+export type PayloadState =
+  | "NOT_DECRYPTED"
+  | "DECRYPTED_SUCCESS"
+  | "DECRYPTION_FAILED";
+
+export type ReplayState =
+  | "NOT_CHECKED"
+  | "CLEAR"
+  | "REPLAY_DETECTED";
+
+export interface IncidentSecurityMetadata {
+  signatureState?: SignatureState;
+  senderAuthorizationState?: SenderAuthorizationState;
+  payloadState?: PayloadState;
+  replayState?: ReplayState;
+  verifiedAt?: string;
+}
+
 export interface SosAlert {
   id: string;
   type: string;
@@ -9,6 +48,8 @@ export interface SosAlert {
   time: string;
   priority: AlertPriority;
   verificationStatus?: AlertVerificationStatus;
+  deliveryState?: DeliveryState;
+  securityMetadata?: IncidentSecurityMetadata;
 }
 
 export interface NetworkNode {

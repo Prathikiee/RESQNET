@@ -20,6 +20,8 @@ data class ReplayCheckRequest(
 data class ReplayFreshnessPolicy(
     val maxMessageAgeMillis: Long? = null,
     val maxFutureClockSkewMillis: Long? = null,
+    val requireCreationTimestamp: Boolean = false,
+    val requireExpirationTimestamp: Boolean = false,
 ) {
     init {
         maxMessageAgeMillis?.let {
@@ -29,6 +31,25 @@ data class ReplayFreshnessPolicy(
             require(it >= 0L) { "maxFutureClockSkewMillis must be >= 0" }
         }
     }
+}
+
+/**
+ * Proposed concrete DEC-04 freshness parameters pending formal team review and sign-off:
+ * - 72-hour maximum message age supports multi-day disconnected DTN relay survivability while bounding
+ *   deduplication cache growth.
+ * - 5-minute maximum future clock skew tolerates realistic offline Android RTC drift while blocking
+ *   far-future timestamp attacks that attempt to pin dedup cache rows past real TTL expiry.
+ */
+object ProposedDtnFreshnessPolicies {
+    const val PROPOSED_MAX_MESSAGE_AGE_MILLIS: Long = 72L * 3600_000L
+    const val PROPOSED_MAX_FUTURE_CLOCK_SKEW_MILLIS: Long = 5L * 60_000L
+
+    val RECOMMENDED_DTN_FRESHNESS_POLICY: ReplayFreshnessPolicy = ReplayFreshnessPolicy(
+        maxMessageAgeMillis = PROPOSED_MAX_MESSAGE_AGE_MILLIS,
+        maxFutureClockSkewMillis = PROPOSED_MAX_FUTURE_CLOCK_SKEW_MILLIS,
+        requireCreationTimestamp = true,
+        requireExpirationTimestamp = true,
+    )
 }
 
 /**

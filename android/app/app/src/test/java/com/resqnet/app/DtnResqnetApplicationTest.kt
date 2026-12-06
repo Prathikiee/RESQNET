@@ -29,6 +29,8 @@ class DtnResqnetApplicationTest {
         assertNotNull(app.database)
         assertNotNull(app.dtnQueueManager)
         assertNotNull(app.secureDtnIngress)
+        assertNotNull(app.meshToDtnIngressBridge)
+        assertNotNull(app.sosSubmissionGateway)
 
         app.startupRecoveryJob?.join()
         assertTrue(app.isStartupRecoveryComplete)
@@ -96,5 +98,7 @@ class DtnResqnetApplicationTest {
         assertNull(failingApp.database)
         assertNull(failingApp.dtnQueueManager)
         assertNull(failingApp.secureDtnIngress)
+        assertNull(failingApp.meshToDtnIngressBridge)
+        assertNull(failingApp.sosSubmissionGateway)
     }
 }

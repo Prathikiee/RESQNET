@@ -1,4 +1,4 @@
-﻿# RESQNET Wire Protocol Specification (v1 Draft)
+# RESQNET Wire Protocol Specification (v1 Draft)
 
 **Document Status:** DRAFT FOR TEAM REVIEW
 **Revision:** v1.4-draft
@@ -257,28 +257,46 @@ To prevent signature verification failures caused by field reordering, character
 #### Isolation of Mutable Relay Metadata `[PROPOSED SPECIFICATION]`
 Any hop-by-hop mutable metadata (e.g., hop counts, relay node identifiers, reception timestamps, signal strength RSSI, or hop-level signatures) **must be strictly isolated from the originating signature**. If a relay node alters or appends routing metadata, it must not invalidate the originating node's end-to-end Ed25519 signature.
 
-#### Proposed Signed Byte Stream `[PROPOSED SPECIFICATION]`
-```
-canonical_signed_bytes = protocol_version (2 bytes BE)
-                      || message_id_bytes (length-prefixed)
-                      || sender_identity_bytes (length-prefixed)
-                      || creation_time (8 bytes BE)
-                      || ttl_expiry (8 bytes BE)
-                      || priority (1 byte)
-                      || location_flag (1 byte)
-                      || recipient_key_id (length-prefixed)
-                      || nonce_iv (12 bytes)
-                      || auth_tag (16 bytes)
-                      || encrypted_payload_bytes (length-prefixed)
+#### Proposed Signed Byte Stream (`DEC-03-SIG-V1`) `[PROPOSED — PENDING TEAM REVIEW]`
+To remain completely independent of outer transport wire serialization (`DEC-06`), both canonical byte streams use explicit ASCII domain separators, Big-Endian (network byte order) integers, explicit fixed/length-prefixed fields, single-byte presence markers (`0x00` = absent, `0x01` = present) for optional fields, and strict UTF-8 identifiers (no leading/trailing whitespace, no ISO control characters):
+
+```text
+header_fields = protocol_version     (uint16 BE, = 1)
+             || message_id_len       (uint16 BE, 1..1024; 1..256 chars)
+             || message_id_utf8      (strict UTF-8 bytes)
+             || sender_pubkey_len    (uint16 BE, = 32)
+             || sender_public_key    (32B raw Ed25519 public key)
+             || creation_time_millis (int64 BE, >= 0 UTC ms)
+             || ttl_expiry_millis    (int64 BE, > creation_time_millis UTC ms)
+             || priority             (uint8, 0=Routine | 1=Urgent | 2=Critical)
+             || coarse_category      (int32 BE, >= 0; 0 if encrypted-only per DEC-14)
+             || location_flag        (uint8, 0=Available | 1=Unavailable)
+             || recipient_key_id_opt (uint8 presence 0x00 | 0x01; if 0x01: uint16 BE len + strict UTF-8)
+
+canonical_signed_bytes (DEC-03-SIG-V1) =
+    "RESQNET-SIG-V1"                 (14B US-ASCII domain tag)
+ || header_fields                    (canonical immutable header fields above)
+ || encapsulated_dek_opt             (uint8 presence 0x00 | 0x01; if 0x01: uint32 BE len [48..4096] + HPKE DEK blob)
+ || nonce_iv_len                     (uint16 BE, = 12)
+ || nonce_iv                         (12B AES-256-GCM IV)
+ || auth_tag_len                     (uint16 BE, = 16)
+ || auth_tag                         (16B AES-256-GCM tag)
+ || encrypted_payload_len            (uint32 BE, 1..16777216)
+ || encrypted_payload                (ciphertext bytes)
 ```
 
-#### Additional Authenticated Data (AAD) `[PROPOSED SPECIFICATION]`
-To bind unencrypted routing headers cryptographically to the ciphertext, the following fields are supplied as AAD to the AES-256-GCM cipher during payload encryption and decryption:
-`AAD = message_id || sender_identity || creation_time || priority`
+#### Additional Authenticated Data (`DEC-03-AAD-V1`) `[PROPOSED — PENDING TEAM REVIEW]`
+To cryptographically bind all immutable plaintext header metadata to the AES-256-GCM ciphertext while preserving domain separation from `DEC-03-SIG-V1`:
+
+```text
+aad_bytes (DEC-03-AAD-V1) =
+    "RESQNET-AAD-V1"                 (14B US-ASCII domain tag)
+ || header_fields                    (exact canonical immutable header fields defined above)
+```
 
 > [!WARNING]
-> **Open Scope `[OPEN - Medha]`:**
-> The exact canonical byte layout, length-prefixing scheme, and AAD field set remain proposed until Medha reviews and signs off on the integrity protection strategy (`DEC-03`). Neither canonical serialization nor signature verification has been implemented, tested, or verified.
+> **Status `[IMPLEMENTED — MEDHA PROVISIONAL]`:**
+> The `DEC-03-SIG-V1` and `DEC-03-AAD-V1` layouts (`Dec03CanonicalCodec`) and binary `DEC-06` codec (`Dec06BinaryWireEnvelopeCodec` `"RQW1"`) are implemented and integrated across `OutboundSosSecuritySealer`, `DtnSecureSosSubmissionGateway`, `InboundEnvelopeValidator`, `CoordinatorGatewayDecryptionPort`, and Room v3 DTN persistence as `IMPLEMENTED — MEDHA PROVISIONAL`, remaining `OPEN` pending formal team ratification.
 
 ### 4.4 Key Distribution, Trust Policy, and Revocation
 `[ESTABLISHED REQUIREMENT]` How sender public keys are authenticated and how encryption keys reach authorized gateways are unresolved design decisions (`security-design.md:21-22`).
@@ -320,11 +338,11 @@ Every incoming envelope received from a mesh peer must be processed in the follo
 7. **Store-Carry-Forward Trigger:** When a suitable peer or gateway is detected, select envelopes by priority and initiate forwarding.
 8. **Delivery State & Expiry:** Record delivery state upon confirmation or expire stale packets.
 
-### 5.2 Room / SQLite Schema Specification `[PROPOSED SPECIFICATION]`
-Proposed Room database entities for persistent DTN storage:
+### 5.2 Room / SQLite Schema Specification (`Database v3`) `[IMPLEMENTED — MEDHA PROVISIONAL]`
+Implemented Room database schema (`DtnDatabase` version `3`, non-destructive `MIGRATION_1_2` and `MIGRATION_2_3`, schema export enabled):
 
 ```sql
--- Core stored DTN message envelope
+-- Core stored DTN message envelope (v3)
 CREATE TABLE dtn_envelopes (
     message_id TEXT PRIMARY KEY NOT NULL,
     protocol_version INTEGER NOT NULL,
@@ -342,14 +360,17 @@ CREATE TABLE dtn_envelopes (
     delivery_state TEXT NOT NULL,          -- e.g., 'QUEUED_OFFLINE', 'TRANSMITTING', 'FORWARDED_TO_PEER'
     retry_count INTEGER NOT NULL DEFAULT 0,
     last_attempt_time INTEGER NOT NULL DEFAULT 0,
-    created_at_local INTEGER NOT NULL
+    next_retry_time INTEGER DEFAULT NULL,
+    created_at_local INTEGER NOT NULL,
+    recipient_key_id TEXT DEFAULT NULL,
+    encapsulated_dek BLOB DEFAULT NULL
 );
 
 -- Deduplication index table surviving application restarts
 CREATE TABLE dtn_dedup_cache (
     message_id TEXT PRIMARY KEY NOT NULL,
     first_seen_time INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER DEFAULT NULL
 );
 
 CREATE INDEX idx_dtn_priority_ttl ON dtn_envelopes(priority DESC, ttl_expiry ASC);
@@ -702,7 +723,7 @@ The following unresolved technical decisions must be reviewed and decided by the
 |---|---|---|---|---|---|---|
 | **DEC-01** | Security / Trust | How are originating node public keys authenticated across an offline mesh without access to an online CA? (`security-design.md:21`) | **Proposed (`PROPOSED — PENDING TEAM APPROVAL`):** Tiered sender authentication & authorization (`security-design.md`):<br>• **Anonymous Citizens:** Send SOS without an account using device-generated Ed25519 keys; valid signature proves key possession only (not identity); no responder privileges.<br>• **Registered Citizens:** Send SOS using device-generated Ed25519 keys; registration does not establish verified real-world identity or grant responder privileges.<br>• **Authorized Responders:** Controlled enrollment with authority-authenticated Ed25519 keys and credentials binding device/key to role/privileges, supporting expiry and revocation (**agency-issued certificates** preferred; **QR offline provisioning** to be evaluated; pure TOFU insufficient for responder privileges).<br>• **Verification & Offline Rules:** Receivers separately (1) verify signature, (2) determine sender category, (3) apply authorization policy, and (4) reject unauthorized responder-only operations (a valid signature alone never grants responder privileges). Responder trust credentials and revocation info must be available offline. | **Medha** | Formal team review and approval of the `PROPOSED — PENDING TEAM APPROVAL` policy (distinguishing signature validity from authorization) and resolution of remaining `OPEN` items: authorization authority; certificate format and issuance infrastructure; QR enrollment protocol; offline revocation distribution and sync (`DEC-05`); credential expiry and lifecycle; individual responder privilege policy; and how citizen public keys are discovered, authenticated, or remembered by receivers for signature verification and replay protection. Neither authentication nor authorization is implemented or verified. | `OPEN` |
 | **DEC-02** | Security / Crypto | How do originating nodes obtain the symmetric 256-bit AES key to encrypt confidential payloads for authorized gateways/backends? (`security-design.md:22`) | **A:** Asymmetric hybrid encryption (ECIES / X25519) using pre-loaded Gateway/Backend Public Keys.<br>**B:** Pre-shared group symmetric key in Keystore. | **Medha** | Medha's specification of the payload key establishment protocol and cryptographic proof. | `OPEN` |
-| **DEC-03** | Security / Framing | What is the exact deterministic canonical byte layout and field sequence covered by the Ed25519 signature? (`security-design.md:23`) | **A:** Canonical big-endian header and ciphertext stream excluding mutable relay headers.<br>**B:** Truncated header hash stream. | **Medha** | Medha's sign-off on the canonical byte sequence definition. Neither canonical serialization nor signature verification has been implemented, tested, or verified. | `OPEN` |
+| **DEC-03** | Security / Framing | What is the exact deterministic canonical byte layout and field sequence covered by the Ed25519 signature and AES-256-GCM AAD? (`security-design.md:23`) | **Proposed (`PROPOSED — PENDING TEAM REVIEW`):** Wire-encoding-independent deterministic Big-Endian binary specification (`Dec03CanonicalCodec`) with domain tags `"RESQNET-SIG-V1"` and `"RESQNET-AAD-V1"`, explicit width/length prefixes, strict UTF-8 identifiers, `0x00`/`0x01` optional presence markers, immutable header fields (including `ttl_expiry`, `coarse_category`, `location_flag`, optional `recipient_key_id`), optional `encapsulated_dek`, `nonce_iv`, `auth_tag`, and `encrypted_payload`, strictly excluding mutable relay/transport metadata. | **Medha** | Formal team review and sign-off on the proposed `DEC-03-SIG-V1` and `DEC-03-AAD-V1` binary formats (`wire-protocol-v1.md` Section 4.3). | `OPEN` |
 | **DEC-04** | Security / Nonce | How is 96-bit AES-GCM nonce uniqueness guaranteed under each key across app reboots, crashes, and key lifecycles? (`security-design.md:24-25`) | **A:** Android Keystore internal hardware random generation with enforced per-key invocation limits and rapid key rotation.<br>**B:** Room SQLite atomic monotonic sequence counter with crash-safe anti-rollback journal. | **Medha** | Medha's formal review and sign-off on a cryptographic nonce architecture that justifies uniqueness under each AES-GCM key, establishes mandatory per-key invocation and rotation limits, and provides crash/reboot state recovery without counter rollback. Neither random nonces nor persistent counters are automatically safe; neither approach has been implemented, tested, or verified. | `OPEN` |
 | **DEC-05** | Security / Policy | How are compromised keys revoked across an offline mesh without internet access? (`security-design.md:26`) | **A:** Signed revocation gossip packets propagated via DTN.<br>**B:** Short-lived epoch keys expiring automatically. | **Medha** | Medha's specification of the offline revocation protocol. | `OPEN` |
 | **DEC-06** | Transport / Radio | What wire serialization format should be adopted for message envelopes? | **A:** Compact binary Protobuf or CBOR.<br>**B:** Canonical JSON with Base64 fields. | **Prathik** | Prathik's empirical BLE throughput and airtime benchmark across inventory devices. | `OPEN` |

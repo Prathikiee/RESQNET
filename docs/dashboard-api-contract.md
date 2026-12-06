@@ -12,12 +12,20 @@ This proposal separates gateway ingestion from the three dashboard read interfac
 incident retrieval, gateway status, and security-event retrieval. It does not implement
 API calls, add a backend, select a backend URL, or replace demo data.
 
-The supplied specifications are present and were reviewed. The checked-out repository
-does not contain the claimed React 19 + TypeScript + Vite dashboard source: `dashboard/`
-contains only a placeholder `test.txt`; there is no package manifest, dashboard types,
-data source, or demo data to inspect. The field proposals below are therefore based on
-the draft specifications and requirements, not on existing dashboard contracts. Revisit
-the shapes against the actual dashboard before implementation.
+The supplied specifications and the existing `dashboard/` application (`React 19 + TypeScript + Vite`)
+have been inspected and aligned at the dashboard data-access boundary (`dashboard/src/types/dashboard.ts`
+and `dashboard/src/data/dashboardDataSource.ts`):
+
+- When `VITE_RESQNET_API_BASE_URL` is unset, `dashboardDataSource` serves local demo records clearly
+  labeled as `DEMO DATA` with zero live gateway claims.
+- When `VITE_RESQNET_API_BASE_URL` is configured, `createHttpDashboardDataSource` fetches and
+  strictly validates backend JSON fail-closed via `parseBackendDashboardPayload`, deduplicates
+  alerts by `id` (ensuring a verified incident is displayed once), never relies on an untrusted
+  boolean `verified` flag alone, never reads browser-exposed secrets, and never silently falls back
+  to demo data on HTTP/schema errors.
+- **Honest Repository Boundary:** No HTTP backend API server implementation exists inside `D:\RESQNET`
+  (this repository hosts the Android application and local React dashboard SPA); backend ingestion and
+  REST endpoint deployment remain external infrastructure work outside the local device mesh.
 
 ## Proposal conventions and shared rules
 

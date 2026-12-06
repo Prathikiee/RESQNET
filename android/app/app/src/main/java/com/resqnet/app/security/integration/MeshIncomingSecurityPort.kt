@@ -27,6 +27,9 @@ data class RelayVerificationDecision(
 
     init {
         if (forwardingDisposition == RelayForwardingDisposition.ALLOW_CIPHERTEXT_FORWARD) {
+            require(!messageId.isNullOrBlank()) {
+                "ALLOW_CIPHERTEXT_FORWARD requires a non-blank messageId"
+            }
             require(verificationOutcome.isEligibleForRelayForwarding) {
                 "ALLOW_CIPHERTEXT_FORWARD requires verificationOutcome.isEligibleForRelayForwarding=true"
             }

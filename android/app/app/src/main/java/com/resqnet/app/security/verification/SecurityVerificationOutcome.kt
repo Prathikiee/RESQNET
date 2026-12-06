@@ -61,14 +61,14 @@ data class SecurityVerificationOutcome(
         get() = authorizationOutcome == AuthorizationOutcome.SENDER_AUTHORIZED
 
     /**
-     * Relays require a verified signature, an explicit [ReplayOutcome.CLEAR] check,
-     * no authorization failure for the evaluated operation, and no active [failure].
+     * Relays require a verified signature, explicit [AuthorizationOutcome.SENDER_AUTHORIZED]
+     * authorization, an explicit [ReplayOutcome.CLEAR] check, and no active [failure].
      * Ordinary citizen SOS messages do not require responder privileges to be forwarded.
      */
     val isEligibleForRelayForwarding: Boolean
         get() = signatureOutcome == SignatureOutcome.SIGNATURE_VERIFIED &&
+            authorizationOutcome == AuthorizationOutcome.SENDER_AUTHORIZED &&
             replayOutcome == ReplayOutcome.CLEAR &&
-            authorizationOutcome != AuthorizationOutcome.UNAUTHORIZED_SENDER &&
             failure == null
 
     init {

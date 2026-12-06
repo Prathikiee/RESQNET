@@ -5,7 +5,7 @@ import androidx.room.Room
 
 /**
  * Thread-safe singleton provider for the persistent SQLite Room [DtnDatabase] instance.
- * Registers [DtnDatabase.MIGRATION_1_2] and uses stable filename "resqnet_dtn.db".
+ * Registers [DtnDatabase.MIGRATION_1_2] and [DtnDatabase.MIGRATION_2_3] and uses stable filename "resqnet_dtn.db".
  * Destructive migration is explicitly disallowed.
  */
 object DtnDatabaseProvider {
@@ -24,7 +24,7 @@ object DtnDatabaseProvider {
             DtnDatabase::class.java,
             DATABASE_NAME,
         )
-            .addMigrations(DtnDatabase.MIGRATION_1_2)
+            .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
             .build()
     }
 

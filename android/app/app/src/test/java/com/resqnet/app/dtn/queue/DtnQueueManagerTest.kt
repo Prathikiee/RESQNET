@@ -36,7 +36,7 @@ class DtnQueueManagerTest {
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
             DtnDatabase::class.java,
-        ).addMigrations(DtnDatabase.MIGRATION_1_2)
+        ).addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -375,7 +375,7 @@ class DtnQueueManagerTest {
         try {
             var clock = 10_000L
             db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .allowMainThreadQueries()
                 .build()
             val qm1 = DtnQueueManager(db1, currentTimeMillis = { clock })
@@ -395,7 +395,7 @@ class DtnQueueManagerTest {
             // Simulate process restart at a later timestamp where expired-1 has expired
             clock = 20_000L
             db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .allowMainThreadQueries()
                 .build()
             val qm2 = DtnQueueManager(db2, currentTimeMillis = { clock })
@@ -589,7 +589,7 @@ class DtnQueueManagerTest {
         try {
             var clock = 10_000L
             db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
                 .allowMainThreadQueries()
                 .build()
@@ -609,7 +609,7 @@ class DtnQueueManagerTest {
 
             clock = 15_000L
             db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                .addMigrations(DtnDatabase.MIGRATION_1_2)
+                .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                 .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
                 .allowMainThreadQueries()
                 .build()

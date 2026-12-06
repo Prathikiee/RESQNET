@@ -61,22 +61,30 @@ class DefaultReplayDetector(
             )
         }
 
-        if (freshnessPolicy != null && timestamp != null) {
-            val maxSkew = freshnessPolicy.maxFutureClockSkewMillis
-            if (maxSkew != null && timestamp - nowMillis > maxSkew) {
-                return malformedFailure("Message creation timestamp exceeds allowed future skew")
+        if (freshnessPolicy != null) {
+            if (freshnessPolicy.requireCreationTimestamp && timestamp == null) {
+                return malformedFailure("Message creation timestamp is required by freshness policy")
             }
-            val maxAge = freshnessPolicy.maxMessageAgeMillis
-            if (maxAge != null && nowMillis - timestamp > maxAge) {
-                return SecurityOutcome.Success(
-                    ReplayDetectionResult(
-                        outcome = ReplayOutcome.NOT_CHECKED,
-                        failure = ReplayFailure(
-                            code = SecurityFailureCode.MESSAGE_EXPIRED,
-                            safeMessage = "Message exceeded allowed freshness window",
+            if (freshnessPolicy.requireExpirationTimestamp && expiration == null) {
+                return malformedFailure("Message expiration timestamp is required by freshness policy")
+            }
+            if (timestamp != null) {
+                val maxSkew = freshnessPolicy.maxFutureClockSkewMillis
+                if (maxSkew != null && timestamp - nowMillis > maxSkew) {
+                    return malformedFailure("Message creation timestamp exceeds allowed future skew")
+                }
+                val maxAge = freshnessPolicy.maxMessageAgeMillis
+                if (maxAge != null && nowMillis - timestamp > maxAge) {
+                    return SecurityOutcome.Success(
+                        ReplayDetectionResult(
+                            outcome = ReplayOutcome.NOT_CHECKED,
+                            failure = ReplayFailure(
+                                code = SecurityFailureCode.MESSAGE_EXPIRED,
+                                safeMessage = "Message exceeded allowed freshness window",
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
             }
         }
 
@@ -126,10 +134,14 @@ class DefaultReplayDetector(
         if (candidate == null || candidate.isBlank()) {
             return null
         }
-        if (candidate.length > MAX_MESSAGE_ID_LENGTH || candidate.trim() != candidate) {
+        if (candidate.length > MAX_MESSAGE_ID_LENGTH ||
+            candidate.trim() != candidate ||
+            candidate.first().isWhitespace() ||
+            candidate.last().isWhitespace()
+        ) {
             return null
         }
-        if (candidate.any { it.isISOControl() }) {
+        if (candidate.any { it.isISOControl() || it == '\uFEFF' }) {
             return null
         }
         return candidate

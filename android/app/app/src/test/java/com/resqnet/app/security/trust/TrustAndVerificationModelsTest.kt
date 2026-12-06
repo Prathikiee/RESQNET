@@ -139,11 +139,8 @@ class TrustAndVerificationModelsTest {
             ),
         )
         assertFalse(unauthorizedOutcome.isEligibleForRelayForwarding)
-    }
 
-    @Test
-    fun ordinaryAnonymousAndRegisteredCitizenSos_areAllowedWithoutResponderPrivileges() {
-        val anonRelayOutcome = SecurityVerificationOutcome(
+        val notEvaluatedAuthorization = SecurityVerificationOutcome(
             signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
             authorizationOutcome = AuthorizationOutcome.NOT_EVALUATED,
             replayOutcome = ReplayOutcome.CLEAR,
@@ -152,9 +149,24 @@ class TrustAndVerificationModelsTest {
             provesRealWorldIdentity = false,
             failure = null,
         )
-        assertTrue(anonRelayOutcome.isEligibleForRelayForwarding)
-        assertFalse(anonRelayOutcome.responderPrivilegesGranted)
+        assertFalse(notEvaluatedAuthorization.isEligibleForRelayForwarding)
 
+        val activeFailureWithAuthorizedClear = SecurityVerificationOutcome(
+            signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
+            authorizationOutcome = AuthorizationOutcome.SENDER_AUTHORIZED,
+            payloadDecryptionOutcome = PayloadDecryptionOutcome.DECRYPTION_FAILED,
+            replayOutcome = ReplayOutcome.CLEAR,
+            senderCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            failure = CryptographicOperationFailure(
+                code = SecurityFailureCode.DECRYPTION_FAILED,
+                safeMessage = "Active decryption failure blocks relay eligibility",
+            ),
+        )
+        assertFalse(activeFailureWithAuthorizedClear.isEligibleForRelayForwarding)
+    }
+
+    @Test
+    fun ordinaryAnonymousAndRegisteredCitizenSos_areAllowedWithoutResponderPrivileges() {
         val anonSosAuthorizedOutcome = SecurityVerificationOutcome(
             signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
             authorizationOutcome = AuthorizationOutcome.SENDER_AUTHORIZED,
@@ -169,6 +181,18 @@ class TrustAndVerificationModelsTest {
         assertTrue(anonSosAuthorizedOutcome.isEligibleForRelayForwarding)
         assertFalse(anonSosAuthorizedOutcome.responderPrivilegesGranted)
         assertFalse(anonSosAuthorizedOutcome.provesRealWorldIdentity)
+
+        val registeredSosAuthorizedOutcome = SecurityVerificationOutcome(
+            signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
+            authorizationOutcome = AuthorizationOutcome.SENDER_AUTHORIZED,
+            replayOutcome = ReplayOutcome.CLEAR,
+            senderCategory = SenderCategory.REGISTERED_CITIZEN,
+            responderPrivilegesGranted = false,
+            provesRealWorldIdentity = false,
+            failure = null,
+        )
+        assertTrue(registeredSosAuthorizedOutcome.isEligibleForRelayForwarding)
+        assertFalse(registeredSosAuthorizedOutcome.responderPrivilegesGranted)
 
         val anonDecision = SenderAuthorizationDecision(
             status = AuthorizationStatus.AUTHORIZED,
@@ -259,6 +283,17 @@ class TrustAndVerificationModelsTest {
         assertTrue(validResponderDecision.isAuthorized)
         assertTrue(validResponderDecision.responderPrivilegesGranted)
         assertFalse(validResponderDecision.provesRealWorldIdentity)
+
+        val validResponderOutcome = SecurityVerificationOutcome(
+            signatureOutcome = SignatureOutcome.SIGNATURE_VERIFIED,
+            authorizationOutcome = AuthorizationOutcome.SENDER_AUTHORIZED,
+            replayOutcome = ReplayOutcome.CLEAR,
+            senderCategory = SenderCategory.AUTHORIZED_RESPONDER,
+            responderPrivilegesGranted = true,
+            provesRealWorldIdentity = true,
+            failure = null,
+        )
+        assertTrue(validResponderOutcome.isEligibleForRelayForwarding)
     }
 
     @Test

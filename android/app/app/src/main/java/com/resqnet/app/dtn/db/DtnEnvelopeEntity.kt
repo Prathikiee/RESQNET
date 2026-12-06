@@ -73,6 +73,12 @@ data class DtnEnvelopeEntity(
 
     @ColumnInfo(name = "created_at_local")
     val createdAtLocal: Long,
+
+    @ColumnInfo(name = "recipient_key_id")
+    val recipientKeyId: String? = null,
+
+    @ColumnInfo(name = "encapsulated_dek")
+    val encapsulatedDek: ByteArray? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -98,6 +104,8 @@ data class DtnEnvelopeEntity(
         if (lastAttemptTime != other.lastAttemptTime) return false
         if (nextRetryTime != other.nextRetryTime) return false
         if (createdAtLocal != other.createdAtLocal) return false
+        if (recipientKeyId != other.recipientKeyId) return false
+        if (!nullableBytesEqual(encapsulatedDek, other.encapsulatedDek)) return false
 
         return true
     }
@@ -121,6 +129,14 @@ data class DtnEnvelopeEntity(
         result = 31 * result + lastAttemptTime.hashCode()
         result = 31 * result + (nextRetryTime?.hashCode() ?: 0)
         result = 31 * result + createdAtLocal.hashCode()
+        result = 31 * result + (recipientKeyId?.hashCode() ?: 0)
+        result = 31 * result + (encapsulatedDek?.contentHashCode() ?: 0)
         return result
+    }
+
+    private fun nullableBytesEqual(a: ByteArray?, b: ByteArray?): Boolean = when {
+        a == null && b == null -> true
+        a != null && b != null -> a.contentEquals(b)
+        else -> false
     }
 }

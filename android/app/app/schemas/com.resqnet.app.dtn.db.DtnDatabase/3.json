@@ -1,0 +1,203 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 3,
+    "identityHash": "b48870b2b588171fa9cd0da508851744",
+    "entities": [
+      {
+        "tableName": "dtn_envelopes",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`message_id` TEXT NOT NULL, `protocol_version` INTEGER NOT NULL, `sender_identity` TEXT NOT NULL, `creation_time` INTEGER NOT NULL, `ttl_expiry` INTEGER NOT NULL, `priority` INTEGER NOT NULL, `coarse_category` INTEGER NOT NULL, `location_flag` INTEGER NOT NULL, `nonce_iv` BLOB NOT NULL, `auth_tag` BLOB NOT NULL, `signature` BLOB NOT NULL, `encrypted_payload` BLOB NOT NULL, `raw_envelope_bytes` BLOB NOT NULL, `delivery_state` TEXT NOT NULL, `retry_count` INTEGER NOT NULL, `last_attempt_time` INTEGER NOT NULL, `next_retry_time` INTEGER, `created_at_local` INTEGER NOT NULL, `recipient_key_id` TEXT, `encapsulated_dek` BLOB, PRIMARY KEY(`message_id`))",
+        "fields": [
+          {
+            "fieldPath": "messageId",
+            "columnName": "message_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "protocolVersion",
+            "columnName": "protocol_version",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "senderIdentity",
+            "columnName": "sender_identity",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creationTime",
+            "columnName": "creation_time",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ttlExpiry",
+            "columnName": "ttl_expiry",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "priority",
+            "columnName": "priority",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coarseCategory",
+            "columnName": "coarse_category",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "locationFlag",
+            "columnName": "location_flag",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nonceIv",
+            "columnName": "nonce_iv",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "authTag",
+            "columnName": "auth_tag",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "signature",
+            "columnName": "signature",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "encryptedPayload",
+            "columnName": "encrypted_payload",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawEnvelopeBytes",
+            "columnName": "raw_envelope_bytes",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deliveryState",
+            "columnName": "delivery_state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "retryCount",
+            "columnName": "retry_count",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastAttemptTime",
+            "columnName": "last_attempt_time",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nextRetryTime",
+            "columnName": "next_retry_time",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "createdAtLocal",
+            "columnName": "created_at_local",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recipientKeyId",
+            "columnName": "recipient_key_id",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "encapsulatedDek",
+            "columnName": "encapsulated_dek",
+            "affinity": "BLOB"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "message_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_dtn_priority_ttl",
+            "unique": false,
+            "columnNames": [
+              "priority",
+              "ttl_expiry"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_dtn_priority_ttl` ON `${TABLE_NAME}` (`priority`, `ttl_expiry`)"
+          },
+          {
+            "name": "idx_dtn_state",
+            "unique": false,
+            "columnNames": [
+              "delivery_state"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_dtn_state` ON `${TABLE_NAME}` (`delivery_state`)"
+          }
+        ]
+      },
+      {
+        "tableName": "dtn_dedup_cache",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`message_id` TEXT NOT NULL, `first_seen_time` INTEGER NOT NULL, `expires_at` INTEGER, PRIMARY KEY(`message_id`))",
+        "fields": [
+          {
+            "fieldPath": "messageId",
+            "columnName": "message_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "firstSeenTime",
+            "columnName": "first_seen_time",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expiresAt",
+            "columnName": "expires_at",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "message_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_dedup_expiry",
+            "unique": false,
+            "columnNames": [
+              "expires_at"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_dedup_expiry` ON `${TABLE_NAME}` (`expires_at`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b48870b2b588171fa9cd0da508851744')"
+    ]
+  }
+}

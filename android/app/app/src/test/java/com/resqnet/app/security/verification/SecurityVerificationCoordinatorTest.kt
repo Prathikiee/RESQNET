@@ -1,6 +1,9 @@
 package com.resqnet.app.security.verification
 
 import com.resqnet.app.security.crypto.SignatureBytes
+import com.resqnet.app.security.crypto.SignatureVerificationResult
+import com.resqnet.app.security.crypto.SignatureVerificationStatus
+import com.resqnet.app.security.crypto.SignatureVerifier
 import com.resqnet.app.security.crypto.TinkEd25519SignatureVerifier
 import com.resqnet.app.security.crypto.TinkEd25519Support
 import com.resqnet.app.security.failure.AuthenticationFailure
@@ -15,13 +18,18 @@ import com.resqnet.app.security.replay.ReplayCheckRequest
 import com.resqnet.app.security.replay.ReplayEntry
 import com.resqnet.app.security.replay.ReplayRecordStore
 import com.resqnet.app.security.replay.ReplayStoreRecordOutcome
+import com.resqnet.app.security.trust.AuthorizationStatus
 import com.resqnet.app.security.trust.CredentialValidationResult
 import com.resqnet.app.security.trust.CredentialValidationStatus
 import com.resqnet.app.security.trust.DefaultSenderTrustEvaluator
 import com.resqnet.app.security.trust.InMemoryOfflineRevocationChecker
 import com.resqnet.app.security.trust.ResponderCredentialValidator
 import com.resqnet.app.security.trust.SecurityOperation
+import com.resqnet.app.security.trust.SenderAuthorizationDecision
+import com.resqnet.app.security.trust.SenderAuthorizationRequest
 import com.resqnet.app.security.trust.SenderCategory
+import com.resqnet.app.security.trust.SenderTrustEvaluator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -202,6 +210,7 @@ class SecurityVerificationCoordinatorTest {
             )
             assertTrue(attackerAttempt.isSignatureValid)
             assertFalse(attackerAttempt.isSenderAuthorized)
+            assertFalse(attackerAttempt.isEligibleForRelayForwarding)
             assertEquals(ReplayOutcome.NOT_CHECKED, attackerAttempt.outcome.replayOutcome)
             assertEquals(0, replayStore.size())
 
@@ -218,6 +227,7 @@ class SecurityVerificationCoordinatorTest {
             )
             assertTrue(revokedAttempt.isSignatureValid)
             assertFalse(revokedAttempt.isSenderAuthorized)
+            assertFalse(revokedAttempt.isEligibleForRelayForwarding)
             assertEquals(SecurityFailureCode.CREDENTIAL_REVOKED, revokedAttempt.outcome.failure?.code)
             assertEquals(ReplayOutcome.NOT_CHECKED, revokedAttempt.outcome.replayOutcome)
             assertEquals(0, replayStore.size())
@@ -438,5 +448,112 @@ class SecurityVerificationCoordinatorTest {
         } finally {
             keyPair.privateSeedBytes.fill(0)
         }
+    }
+
+    @Test
+    fun stageExceptionsAndContractMismatchesFailClosedBeforeReplayWhilePropagatingCancellation() = runBlocking {
+        val senderKey = SigningPublicKey(ByteArray(32) { 0x11 })
+        val otherKey = SigningPublicKey(ByteArray(32) { 0x22 })
+        val replayStore = InMemoryReplayRecordStore()
+        val request = SecurityVerificationRequest(
+            senderPublicKey = senderKey,
+            canonicalPayload = "CONTRACT-GUARD".encodeToByteArray(),
+            signature = SignatureBytes(ByteArray(64) { 0x33 }),
+            claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+            requestedOperation = SecurityOperation.SEND_SOS,
+            replayCheckRequest = ReplayCheckRequest("contract-guard-id"),
+        )
+
+        // 1. SignatureVerifier returning mismatched signerPublicKey fails closed before Stage 3/4
+        val mismatchedKeyReport = SecurityVerificationCoordinator(
+            signatureVerifier = object : SignatureVerifier {
+                override suspend fun verify(
+                    publicKey: SigningPublicKey,
+                    canonicalPayload: ByteArray,
+                    signature: SignatureBytes,
+                ): SignatureVerificationResult = SignatureVerificationResult(
+                    status = SignatureVerificationStatus.VALID,
+                    signerPublicKey = otherKey,
+                )
+            },
+            senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+            replayDetector = DefaultReplayDetector(replayStore, currentTimeMillis = { 10_000L }),
+        ).verify(request)
+        assertFalse(mismatchedKeyReport.isSignatureValid)
+        assertFalse(mismatchedKeyReport.isEligibleForRelayForwarding)
+        assertEquals(0, replayStore.size())
+
+        // 2. Stage 2 exception fails closed; Stage 2 CancellationException propagates
+        val throwingVerifierReport = SecurityVerificationCoordinator(
+            signatureVerifier = object : SignatureVerifier {
+                override suspend fun verify(
+                    publicKey: SigningPublicKey,
+                    canonicalPayload: ByteArray,
+                    signature: SignatureBytes,
+                ): SignatureVerificationResult = throw IllegalStateException("Verifier internal failure")
+            },
+            senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+            replayDetector = DefaultReplayDetector(replayStore, currentTimeMillis = { 10_000L }),
+        ).verify(request)
+        assertFalse(throwingVerifierReport.isSignatureValid)
+        assertFalse(throwingVerifierReport.isEligibleForRelayForwarding)
+        assertEquals(0, replayStore.size())
+
+        // 3. Stage 3 evaluator returning wrong requestedOperation or throwing fails closed before Stage 4
+        val validSigVerifier = object : SignatureVerifier {
+            override suspend fun verify(
+                publicKey: SigningPublicKey,
+                canonicalPayload: ByteArray,
+                signature: SignatureBytes,
+            ): SignatureVerificationResult = SignatureVerificationResult(
+                status = SignatureVerificationStatus.VALID,
+                signerPublicKey = publicKey,
+            )
+        }
+        val mismatchedOpReport = SecurityVerificationCoordinator(
+            signatureVerifier = validSigVerifier,
+            senderTrustEvaluator = object : SenderTrustEvaluator {
+                override suspend fun evaluate(request: SenderAuthorizationRequest): SenderAuthorizationDecision =
+                    SenderAuthorizationDecision(
+                        status = AuthorizationStatus.AUTHORIZED,
+                        resolvedCategory = SenderCategory.AUTHORIZED_RESPONDER,
+                        requestedOperation = SecurityOperation.RESPONDER_ONLY_OPERATION,
+                        responderPrivilegesGranted = true,
+                    )
+            },
+            replayDetector = DefaultReplayDetector(replayStore, currentTimeMillis = { 10_000L }),
+        ).verify(request)
+        assertFalse(mismatchedOpReport.isSenderAuthorized)
+        assertFalse(mismatchedOpReport.isEligibleForRelayForwarding)
+        assertEquals(0, replayStore.size())
+
+        val throwingEvalReport = SecurityVerificationCoordinator(
+            signatureVerifier = validSigVerifier,
+            senderTrustEvaluator = object : SenderTrustEvaluator {
+                override suspend fun evaluate(request: SenderAuthorizationRequest): SenderAuthorizationDecision =
+                    throw IllegalStateException("Trust provider fault")
+            },
+            replayDetector = DefaultReplayDetector(replayStore, currentTimeMillis = { 10_000L }),
+        ).verify(request)
+        assertFalse(throwingEvalReport.isSenderAuthorized)
+        assertFalse(throwingEvalReport.isEligibleForRelayForwarding)
+        assertEquals(0, replayStore.size())
+
+        // 4. Cancellation in Stage 3 propagates untouched without touching replayStore
+        var cancellationPropagated = false
+        try {
+            SecurityVerificationCoordinator(
+                signatureVerifier = validSigVerifier,
+                senderTrustEvaluator = object : SenderTrustEvaluator {
+                    override suspend fun evaluate(request: SenderAuthorizationRequest): SenderAuthorizationDecision =
+                        throw CancellationException("Trust check cancelled")
+                },
+                replayDetector = DefaultReplayDetector(replayStore, currentTimeMillis = { 10_000L }),
+            ).verify(request)
+        } catch (_: CancellationException) {
+            cancellationPropagated = true
+        }
+        assertTrue(cancellationPropagated)
+        assertEquals(0, replayStore.size())
     }
 }

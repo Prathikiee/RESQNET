@@ -24,7 +24,18 @@ data class DtnEnvelope(
     val lastAttemptTime: Long = 0L,
     val nextRetryTime: Long? = null,
     val createdAtLocal: Long = System.currentTimeMillis(),
+    val recipientKeyId: String? = null,
+    val encapsulatedDek: ByteArray? = null,
 ) {
+    /**
+     * Legacy pre-v3 or unsealed records carry null/undersized [encapsulatedDek] and must never be
+     * accepted as valid HPKE-sealed `DEC-03` payloads by gateway decryption paths.
+     */
+    fun hasValidDec03EncapsulationMetadata(): Boolean {
+        val dek = encapsulatedDek ?: return false
+        return dek.size >= 48 && dek.size <= 4096
+    }
+
     fun toEntity(): DtnEnvelopeEntity = DtnEnvelopeEntity(
         messageId = messageId,
         protocolVersion = protocolVersion,
@@ -44,6 +55,8 @@ data class DtnEnvelope(
         lastAttemptTime = lastAttemptTime,
         nextRetryTime = nextRetryTime,
         createdAtLocal = createdAtLocal,
+        recipientKeyId = recipientKeyId,
+        encapsulatedDek = encapsulatedDek?.copyOf(),
     )
 
     override fun equals(other: Any?): Boolean {
@@ -70,6 +83,8 @@ data class DtnEnvelope(
         if (lastAttemptTime != other.lastAttemptTime) return false
         if (nextRetryTime != other.nextRetryTime) return false
         if (createdAtLocal != other.createdAtLocal) return false
+        if (recipientKeyId != other.recipientKeyId) return false
+        if (!nullableBytesEqual(encapsulatedDek, other.encapsulatedDek)) return false
 
         return true
     }
@@ -93,7 +108,15 @@ data class DtnEnvelope(
         result = 31 * result + lastAttemptTime.hashCode()
         result = 31 * result + (nextRetryTime?.hashCode() ?: 0)
         result = 31 * result + createdAtLocal.hashCode()
+        result = 31 * result + (recipientKeyId?.hashCode() ?: 0)
+        result = 31 * result + (encapsulatedDek?.contentHashCode() ?: 0)
         return result
+    }
+
+    private fun nullableBytesEqual(a: ByteArray?, b: ByteArray?): Boolean = when {
+        a == null && b == null -> true
+        a != null && b != null -> a.contentEquals(b)
+        else -> false
     }
 
     companion object {
@@ -116,6 +139,8 @@ data class DtnEnvelope(
             lastAttemptTime = entity.lastAttemptTime,
             nextRetryTime = entity.nextRetryTime,
             createdAtLocal = entity.createdAtLocal,
+            recipientKeyId = entity.recipientKeyId,
+            encapsulatedDek = entity.encapsulatedDek?.copyOf(),
         )
     }
 }

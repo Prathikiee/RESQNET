@@ -65,8 +65,17 @@ class RoomReplayRecordStore(
                             )
                         } else {
                             dedupDao.deleteRecordById(entry.messageId)
-                            dedupDao.insertRecord(entity)
-                            SecurityOutcome.Success(ReplayStoreRecordOutcome.RecordedAsNew)
+                            val retryRowId = dedupDao.insertRecord(entity)
+                            if (retryRowId == -1L) {
+                                SecurityOutcome.Failure(
+                                    CryptographicOperationFailure(
+                                        code = SecurityFailureCode.UNSUPPORTED_OPERATION,
+                                        safeMessage = "DTN replay persistence store failed to persist deduplication record",
+                                    ),
+                                )
+                            } else {
+                                SecurityOutcome.Success(ReplayStoreRecordOutcome.RecordedAsNew)
+                            }
                         }
                     } else {
                         SecurityOutcome.Success(ReplayStoreRecordOutcome.RecordedAsNew)

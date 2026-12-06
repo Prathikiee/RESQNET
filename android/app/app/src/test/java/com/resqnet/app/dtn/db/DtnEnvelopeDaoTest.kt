@@ -30,7 +30,7 @@ class DtnEnvelopeDaoTest {
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
             DtnDatabase::class.java,
-        ).addMigrations(DtnDatabase.MIGRATION_1_2)
+        ).addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         envelopeDao = database.envelopeDao()
@@ -135,13 +135,16 @@ class DtnEnvelopeDaoTest {
             try {
                 // 1. Open file-backed database and insert envelope
                 db1 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                    .addMigrations(DtnDatabase.MIGRATION_1_2)
+                    .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                     .allowMainThreadQueries()
                     .build()
 
+                val expectedDek = ByteArray(80) { (it + 1).toByte() }
                 val envelope = createSampleEnvelope("persist-msg-1", DtnPriority.CRITICAL, ttlExpiry = 120_000L).copy(
                     encryptedPayload = ByteArray(16) { 0xAA.toByte() },
                     deliveryState = DtnDeliveryState.QUEUED_OFFLINE,
+                    recipientKeyId = "gw-v3-1",
+                    encapsulatedDek = expectedDek,
                 )
                 db1.envelopeDao().insertEnvelope(envelope.toEntity())
                 db1.close()
@@ -149,7 +152,7 @@ class DtnEnvelopeDaoTest {
 
                 // 2. Reopen database file
                 db2 = Room.databaseBuilder(context, DtnDatabase::class.java, dbName)
-                    .addMigrations(DtnDatabase.MIGRATION_1_2)
+                    .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
                     .allowMainThreadQueries()
                     .build()
 
@@ -160,6 +163,14 @@ class DtnEnvelopeDaoTest {
                 assertEquals(120_000L, retrieved?.ttlExpiry)
                 assertEquals(DtnDeliveryState.QUEUED_OFFLINE.name, retrieved?.deliveryState)
                 assertArrayEquals(ByteArray(16) { 0xAA.toByte() }, retrieved?.encryptedPayload)
+                assertEquals("gw-v3-1", retrieved?.recipientKeyId)
+                assertArrayEquals(expectedDek, retrieved?.encapsulatedDek)
+                assertEquals(true, DtnEnvelope.fromEntity(retrieved!!).hasValidDec03EncapsulationMetadata())
+                assertEquals(
+                    false,
+                    createSampleEnvelope("legacy-no-dek", DtnPriority.ROUTINE, ttlExpiry = 120_000L)
+                        .hasValidDec03EncapsulationMetadata(),
+                )
             } finally {
                 db1?.close()
                 db2?.close()

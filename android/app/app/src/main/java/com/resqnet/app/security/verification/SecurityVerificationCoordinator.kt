@@ -22,6 +22,7 @@ import com.resqnet.app.security.trust.SenderAuthorizationDecision
 import com.resqnet.app.security.trust.SenderAuthorizationRequest
 import com.resqnet.app.security.trust.SenderCategory
 import com.resqnet.app.security.trust.SenderTrustEvaluator
+import kotlinx.coroutines.CancellationException
 
 /**
  * Input bundle for [SecurityVerificationCoordinator], keeping signature verification,
@@ -145,17 +146,46 @@ class SecurityVerificationCoordinator private constructor(
         }
 
         // Stage 2: Ed25519 signature verification
-        val sigResult = signatureVerifier.verify(
-            publicKey = request.senderPublicKey,
-            canonicalPayload = request.canonicalPayloadBytes(),
-            signature = request.signature,
-        )
-        if (!sigResult.isCryptographicallyValid) {
-            val failure = sigResult.failure
-                ?: AuthenticationFailure(
+        val sigResult = try {
+            signatureVerifier.verify(
+                publicKey = request.senderPublicKey,
+                canonicalPayload = request.canonicalPayloadBytes(),
+                signature = request.signature,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            SignatureVerificationResult(
+                status = SignatureVerificationStatus.INVALID,
+                signerPublicKey = request.senderPublicKey,
+                failure = AuthenticationFailure(
                     code = SecurityFailureCode.INVALID_SIGNATURE,
                     safeMessage = "Sender Ed25519 signature verification failed",
+                ),
+            )
+        }
+        if (!sigResult.isCryptographicallyValid || sigResult.signerPublicKey != request.senderPublicKey) {
+            val failure = if (sigResult.signerPublicKey != request.senderPublicKey) {
+                AuthenticationFailure(
+                    code = SecurityFailureCode.INVALID_SIGNATURE,
+                    safeMessage = "Verified public key does not match request sender key",
                 )
+            } else {
+                sigResult.failure
+                    ?: AuthenticationFailure(
+                        code = SecurityFailureCode.INVALID_SIGNATURE,
+                        safeMessage = "Sender Ed25519 signature verification failed",
+                    )
+            }
+            val failedSigResult = if (sigResult.signerPublicKey != request.senderPublicKey) {
+                SignatureVerificationResult(
+                    status = SignatureVerificationStatus.INVALID,
+                    signerPublicKey = request.senderPublicKey,
+                    failure = failure,
+                )
+            } else {
+                sigResult
+            }
             return SecurityVerificationReport(
                 requestedOperation = request.requestedOperation,
                 outcome = SecurityVerificationOutcome(
@@ -166,7 +196,7 @@ class SecurityVerificationCoordinator private constructor(
                     senderCategory = SenderCategory.UNKNOWN,
                     failure = failure,
                 ),
-                signatureVerification = sigResult,
+                signatureVerification = failedSigResult,
             )
         }
 
@@ -201,11 +231,35 @@ class SecurityVerificationCoordinator private constructor(
                 rawCredentialEvidence = evidenceBytes,
             )
             senderTrustEvaluator.evaluate(authRequest)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            SenderAuthorizationDecision(
+                status = AuthorizationStatus.DENIED,
+                resolvedCategory = SenderCategory.UNKNOWN,
+                requestedOperation = request.requestedOperation,
+                failure = AuthorizationFailure(
+                    code = SecurityFailureCode.UNAUTHORIZED_SENDER,
+                    safeMessage = "Sender authorization evaluation failed",
+                    senderCategory = request.claimedCategory,
+                ),
+            )
         } finally {
             evidenceBytes?.fill(0)
         }
 
-        if (authDecision.status == AuthorizationStatus.DENIED) {
+        if (authDecision.status == AuthorizationStatus.DENIED ||
+            authDecision.requestedOperation != request.requestedOperation
+        ) {
+            val decisionFailure = if (authDecision.status == AuthorizationStatus.DENIED) {
+                authDecision.failure
+            } else {
+                AuthorizationFailure(
+                    code = SecurityFailureCode.UNAUTHORIZED_SENDER,
+                    safeMessage = "Authorization decision operation mismatch",
+                    senderCategory = authDecision.resolvedCategory,
+                )
+            }
             return SecurityVerificationReport(
                 requestedOperation = request.requestedOperation,
                 outcome = SecurityVerificationOutcome(
@@ -216,7 +270,7 @@ class SecurityVerificationCoordinator private constructor(
                     senderCategory = authDecision.resolvedCategory,
                     responderPrivilegesGranted = false,
                     provesRealWorldIdentity = false,
-                    failure = authDecision.failure,
+                    failure = decisionFailure,
                 ),
                 signatureVerification = sigResult,
                 authorizationDecision = authDecision,

@@ -15,8 +15,10 @@ import com.resqnet.app.security.key.KeyRole
 import com.resqnet.app.security.key.LocalEncryptionKeyDescriptor
 import com.resqnet.app.security.key.SecretKeyMaterial
 import com.resqnet.app.security.key.WrappingKeyHandle
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.GeneralSecurityException
 import java.util.concurrent.ConcurrentHashMap
@@ -33,6 +35,8 @@ interface HpkeRecipientKeyManager {
     suspend fun getRecipientPublicKey(handle: DecryptionKeyHandle): SecurityOutcome<EncryptionPublicKey>
 
     suspend fun hasRecipientKey(handle: DecryptionKeyHandle): SecurityOutcome<Boolean>
+
+    suspend fun rotateRecipientKey(handle: DecryptionKeyHandle): SecurityOutcome<LocalEncryptionKeyDescriptor>
 
     suspend fun deleteRecipientKey(handle: DecryptionKeyHandle): SecurityOutcome<Unit>
 }
@@ -126,6 +130,12 @@ class KeystoreProtectedHpkeRecipientKeyManager internal constructor(
                 }
             }
         }
+
+    override suspend fun rotateRecipientKey(
+        handle: DecryptionKeyHandle,
+    ): SecurityOutcome<LocalEncryptionKeyDescriptor> = withAliasLock(handle) {
+        generateAndPersistRecipientKey(handle)
+    }
 
     override suspend fun deleteRecipientKey(handle: DecryptionKeyHandle): SecurityOutcome<Unit> =
         withAliasLock(handle) {
@@ -257,14 +267,22 @@ class KeystoreProtectedHpkeRecipientKeyManager internal constructor(
                         publicKey = publicKey,
                         protectedPrivateKeyset = protectOutcome.value,
                     )
-                    when (val putOutcome = recordStore.put(handle.alias, record)) {
-                        is SecurityOutcome.Success -> SecurityOutcome.Success(descriptorFor(handle, publicKey))
-                        is SecurityOutcome.Failure -> {
-                            // Partial creation rollback: remove ONLY newly created wrapping keys.
-                            if (!wrappingKeyExistedBefore) {
+                    var persisted = false
+                    try {
+                        when (val putOutcome = recordStore.put(handle.alias, record)) {
+                            is SecurityOutcome.Success -> {
+                                persisted = true
+                                SecurityOutcome.Success(descriptorFor(handle, publicKey))
+                            }
+
+                            is SecurityOutcome.Failure -> putOutcome
+                        }
+                    } finally {
+                        // Partial creation rollback: remove ONLY newly created wrapping keys even on cancellation.
+                        if (!persisted && !wrappingKeyExistedBefore) {
+                            withContext(NonCancellable) {
                                 keyProtectionProvider.deleteWrappingKey(wrappingHandle)
                             }
-                            putOutcome
                         }
                     }
                 }

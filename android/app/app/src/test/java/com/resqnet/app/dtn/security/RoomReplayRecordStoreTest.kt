@@ -185,4 +185,20 @@ class RoomReplayRecordStoreTest {
         }
         assertTrue(caughtCancellation)
     }
+
+    @Test
+    fun testFailsClosedWhenRetryInsertAlsoFails() = runBlocking {
+        val alwaysIgnoreInsertDao = object : DtnDedupDao {
+            private val realDao = database.dedupDao()
+            override suspend fun insertRecord(entity: DtnDedupEntity): Long = -1L
+            override suspend fun getRecordById(messageId: String) = realDao.getRecordById(messageId)
+            override suspend fun purgeExpiredRecords(nowMillis: Long) = realDao.purgeExpiredRecords(nowMillis)
+            override suspend fun countRecords() = realDao.countRecords()
+            override suspend fun deleteRecordById(messageId: String) = realDao.deleteRecordById(messageId)
+        }
+
+        val brokenStore = RoomReplayRecordStore(database, alwaysIgnoreInsertDao)
+        val outcome = brokenStore.recordIfAbsent(ReplayEntry("msg-silent-insert-fail", 10_000L, 50_000L))
+        assertTrue(outcome is SecurityOutcome.Failure)
+    }
 }

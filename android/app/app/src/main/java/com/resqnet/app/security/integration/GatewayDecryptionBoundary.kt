@@ -1,18 +1,35 @@
 package com.resqnet.app.security.integration
 
 import com.resqnet.app.security.crypto.AesGcmSealedPayload
+import com.resqnet.app.security.crypto.CanonicalHeaderMetadata
+import com.resqnet.app.security.crypto.CanonicalSignedEnvelopeInput
+import com.resqnet.app.security.crypto.Dec03CanonicalCodec
 import com.resqnet.app.security.crypto.DekPayloadCipher
+import com.resqnet.app.security.crypto.HpkeCipherSuite
 import com.resqnet.app.security.crypto.HpkeDekCipher
 import com.resqnet.app.security.crypto.HpkeEncapsulatedDek
+import com.resqnet.app.security.crypto.SignatureBytes
+import com.resqnet.app.security.crypto.SymmetricPayloadAlgorithm
 import com.resqnet.app.security.failure.AuthenticationFailure
+import com.resqnet.app.security.failure.CryptographicOperationFailure
+import com.resqnet.app.security.failure.KeyManagementFailure
+import com.resqnet.app.security.failure.SecurityFailure
+import com.resqnet.app.security.failure.SecurityFailureCategory
 import com.resqnet.app.security.failure.SecurityFailureCode
 import com.resqnet.app.security.failure.SecurityOutcome
 import com.resqnet.app.security.key.DecryptionKeyHandle
+import com.resqnet.app.security.key.KeyRole
+import com.resqnet.app.security.key.SigningPublicKey
+import com.resqnet.app.security.replay.ReplayCheckRequest
+import com.resqnet.app.security.trust.SecurityOperation
+import com.resqnet.app.security.trust.SenderCategory
+import com.resqnet.app.security.verification.AuthorizationOutcome
 import com.resqnet.app.security.verification.PayloadDecryptionOutcome
 import com.resqnet.app.security.verification.ReplayOutcome
 import com.resqnet.app.security.verification.SecurityVerificationCoordinator
 import com.resqnet.app.security.verification.SecurityVerificationOutcome
 import com.resqnet.app.security.verification.SecurityVerificationRequest
+import com.resqnet.app.security.verification.SignatureOutcome
 
 /**
  * Policy-independent gateway decryption input bundle combining an already-parsed envelope's
@@ -60,6 +77,10 @@ sealed interface GatewayDecryptionOutcome {
         override val securityReport: SanitizedSecurityReport,
     ) : GatewayDecryptionOutcome, AutoCloseable {
         private val lock = Any()
+
+        init {
+            requireValidDecryptedOutcome(verificationOutcome)
+        }
 
         @Volatile
         private var closed: Boolean = false
@@ -122,28 +143,58 @@ sealed interface GatewayDecryptionOutcome {
                 plaintext: ByteArray,
                 verificationOutcome: SecurityVerificationOutcome,
                 securityReport: SanitizedSecurityReport,
-            ): Decrypted = Decrypted(
-                buffer = plaintext.copyOf(),
-                verificationOutcome = verificationOutcome,
-                securityReport = securityReport,
-            )
+            ): Decrypted {
+                requireValidDecryptedOutcome(verificationOutcome)
+                return Decrypted(
+                    buffer = plaintext.copyOf(),
+                    verificationOutcome = verificationOutcome,
+                    securityReport = securityReport,
+                )
+            }
 
             internal fun takeOwnership(
                 plaintext: ByteArray,
                 verificationOutcome: SecurityVerificationOutcome,
                 securityReport: SanitizedSecurityReport,
-            ): Decrypted = Decrypted(
-                buffer = plaintext,
-                verificationOutcome = verificationOutcome,
-                securityReport = securityReport,
-            )
+            ): Decrypted {
+                requireValidDecryptedOutcome(verificationOutcome)
+                return Decrypted(
+                    buffer = plaintext,
+                    verificationOutcome = verificationOutcome,
+                    securityReport = securityReport,
+                )
+            }
+
+            private fun requireValidDecryptedOutcome(outcome: SecurityVerificationOutcome) {
+                require(outcome.isSignatureValid) {
+                    "Decrypted payload requires verified signature"
+                }
+                require(outcome.isSenderAuthorized) {
+                    "Decrypted payload requires explicit sender authorization"
+                }
+                require(outcome.replayOutcome == ReplayOutcome.CLEAR) {
+                    "Decrypted payload requires ReplayOutcome.CLEAR"
+                }
+                require(outcome.payloadDecryptionOutcome == PayloadDecryptionOutcome.DECRYPTED_SUCCESS) {
+                    "Decrypted payload requires PayloadDecryptionOutcome.DECRYPTED_SUCCESS"
+                }
+                require(outcome.failure == null) {
+                    "Decrypted payload must not carry an active SecurityFailure"
+                }
+            }
         }
     }
 
     data class Rejected(
         override val verificationOutcome: SecurityVerificationOutcome,
         override val securityReport: SanitizedSecurityReport,
-    ) : GatewayDecryptionOutcome
+    ) : GatewayDecryptionOutcome {
+        init {
+            require(verificationOutcome.payloadDecryptionOutcome != PayloadDecryptionOutcome.DECRYPTED_SUCCESS) {
+                "Rejected outcome must not claim PayloadDecryptionOutcome.DECRYPTED_SUCCESS"
+            }
+        }
+    }
 }
 
 /**
@@ -152,6 +203,53 @@ sealed interface GatewayDecryptionOutcome {
  */
 interface GatewayPayloadDecryptionPort {
     suspend fun verifyAndDecrypt(request: GatewayDecryptionRequest): GatewayDecryptionOutcome
+}
+
+/**
+ * Strict, non-fallback gateway request enforcing `DEC-03-SIG-V1` and `DEC-03-AAD-V1`
+ * consistency across parsed header fields, HPKE DEK encapsulation, AES-256-GCM sealed payload,
+ * replay metadata, and recipient key handle (`DEC-03` remains PROPOSED — PENDING TEAM REVIEW).
+ */
+class Dec03GatewayDecryptionRequest(
+    val header: CanonicalHeaderMetadata,
+    val signature: SignatureBytes,
+    val claimedCategory: SenderCategory,
+    val requestedOperation: SecurityOperation,
+    val decryptionKey: DecryptionKeyHandle,
+    val encapsulatedDek: HpkeEncapsulatedDek,
+    val sealedPayload: AesGcmSealedPayload,
+    hpkeContextInfo: ByteArray? = null,
+    rawCredentialEvidence: ByteArray? = null,
+    receivedCanonicalSignedBytes: ByteArray? = null,
+    receivedAssociatedData: ByteArray? = null,
+) {
+    private val encodedContextInfo: ByteArray? = hpkeContextInfo?.copyOf()
+    private val encodedCredentialEvidence: ByteArray? = rawCredentialEvidence?.copyOf()
+    private val encodedReceivedSignedBytes: ByteArray? = receivedCanonicalSignedBytes?.copyOf()
+    private val encodedReceivedAad: ByteArray? = receivedAssociatedData?.copyOf()
+
+    fun hpkeContextInfoBytes(): ByteArray? = encodedContextInfo?.copyOf()
+
+    fun rawCredentialEvidenceBytes(): ByteArray? = encodedCredentialEvidence?.copyOf()
+
+    fun receivedCanonicalSignedBytesOrNull(): ByteArray? = encodedReceivedSignedBytes?.copyOf()
+
+    fun receivedAssociatedDataOrNull(): ByteArray? = encodedReceivedAad?.copyOf()
+
+    override fun toString(): String =
+        "Dec03GatewayDecryptionRequest(header=$header, decryptionKey=$decryptionKey, " +
+            "sealedPayload=$sealedPayload, encapsulatedDek=$encapsulatedDek, " +
+            "hasReceivedSignedBytes=${encodedReceivedSignedBytes != null}, " +
+            "hasReceivedAad=${encodedReceivedAad != null})"
+}
+
+/**
+ * Extension port for strict `DEC-03` canonical gateway verification and decryption where the
+ * gateway independently reconstructs `DEC-03-SIG-V1` and `DEC-03-AAD-V1` from parsed envelope fields
+ * and rejects any caller/wire disagreement before touching replay state or private decryption keys.
+ */
+interface Dec03GatewayPayloadDecryptionPort {
+    suspend fun verifyAndDecryptDec03(request: Dec03GatewayDecryptionRequest): GatewayDecryptionOutcome
 }
 
 /**
@@ -167,16 +265,158 @@ class CoordinatorGatewayDecryptionPort(
     private val coordinator: SecurityVerificationCoordinator,
     private val hpkeDekCipher: HpkeDekCipher,
     private val payloadCipher: DekPayloadCipher,
-) : GatewayPayloadDecryptionPort {
+) : GatewayPayloadDecryptionPort, Dec03GatewayPayloadDecryptionPort {
+
+    override suspend fun verifyAndDecryptDec03(
+        request: Dec03GatewayDecryptionRequest,
+    ): GatewayDecryptionOutcome {
+        val preFailure = validateAndBuildDec03Inputs(request)
+        if (preFailure is SecurityOutcome.Failure) {
+            return preCoordinatorRejected(preFailure.failure)
+        }
+        val validated = (preFailure as SecurityOutcome.Success).value
+        return verifyAndDecrypt(validated)
+    }
+
+    private fun validateAndBuildDec03Inputs(
+        request: Dec03GatewayDecryptionRequest,
+    ): SecurityOutcome<GatewayDecryptionRequest> {
+        if (request.sealedPayload.algorithm != SymmetricPayloadAlgorithm.AES_256_GCM_NO_PREFIX ||
+            request.sealedPayload.formatVersion != AesGcmSealedPayload.CURRENT_FORMAT_VERSION
+        ) {
+            return SecurityOutcome.Failure(
+                AuthenticationFailure(
+                    code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                    safeMessage = "Unsupported sealed payload algorithm or format version",
+                ),
+            )
+        }
+        if (request.encapsulatedDek.suite != HpkeCipherSuite.DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM_NO_PREFIX ||
+            request.encapsulatedDek.formatVersion != HpkeEncapsulatedDek.CURRENT_FORMAT_VERSION
+        ) {
+            return SecurityOutcome.Failure(
+                AuthenticationFailure(
+                    code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                    safeMessage = "Unsupported HPKE cipher suite or format version",
+                ),
+            )
+        }
+
+        val expectedKeyId = request.header.recipientKeyId
+        val actualHandleKeyId = request.decryptionKey.keyId?.value
+        if (expectedKeyId != null && expectedKeyId != actualHandleKeyId) {
+            return SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_NOT_FOUND,
+                    safeMessage = "Gateway decryption key identifier does not match envelope recipient_key_id",
+                    keyAlias = request.decryptionKey.alias,
+                    keyRole = KeyRole.ENCRYPTION,
+                ),
+            )
+        }
+        if (expectedKeyId == null && actualHandleKeyId != null) {
+            return SecurityOutcome.Failure(
+                AuthenticationFailure(
+                    code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                    safeMessage = "Envelope omits recipient_key_id expected by recipient key handle",
+                ),
+            )
+        }
+
+        val canonicalInput = CanonicalSignedEnvelopeInput.fromSealedPayload(
+            header = request.header,
+            sealedPayload = request.sealedPayload,
+            encapsulatedDek = request.encapsulatedDek,
+        )
+        val expectedSignedOutcome = Dec03CanonicalCodec.encodeCanonicalSignedBytes(canonicalInput)
+        if (expectedSignedOutcome is SecurityOutcome.Failure) {
+            return expectedSignedOutcome
+        }
+        val expectedSignedBytes = (expectedSignedOutcome as SecurityOutcome.Success).value
+
+        request.receivedCanonicalSignedBytesOrNull()?.let { receivedBytes ->
+            val decoded = Dec03CanonicalCodec.decodeAndValidateCanonicalSignedBytes(receivedBytes)
+            if (decoded is SecurityOutcome.Failure) {
+                return decoded
+            }
+            val decodedInput = (decoded as SecurityOutcome.Success).value
+            if (decodedInput != canonicalInput || !receivedBytes.contentEquals(expectedSignedBytes)) {
+                return SecurityOutcome.Failure(
+                    AuthenticationFailure(
+                        code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                        safeMessage = "Parsed envelope fields disagree with DEC-03-SIG-V1 canonical signed bytes",
+                    ),
+                )
+            }
+        }
+
+        val expectedAadOutcome = Dec03CanonicalCodec.encodeAssociatedData(request.header)
+        if (expectedAadOutcome is SecurityOutcome.Failure) {
+            return expectedAadOutcome
+        }
+        val expectedAadBytes = (expectedAadOutcome as SecurityOutcome.Success).value
+
+        request.receivedAssociatedDataOrNull()?.let { receivedAad ->
+            val decodedAad = Dec03CanonicalCodec.decodeAndValidateAssociatedData(receivedAad)
+            if (decodedAad is SecurityOutcome.Failure) {
+                return decodedAad
+            }
+            if (!receivedAad.contentEquals(expectedAadBytes)) {
+                return SecurityOutcome.Failure(
+                    AuthenticationFailure(
+                        code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                        safeMessage = "Supplied AAD disagrees with independently reconstructed DEC-03-AAD-V1 bytes",
+                    ),
+                )
+            }
+        }
+
+        val verificationRequest = SecurityVerificationRequest(
+            senderPublicKey = SigningPublicKey(request.header.senderPublicKeyBytes()),
+            canonicalPayload = expectedSignedBytes,
+            signature = request.signature,
+            claimedCategory = request.claimedCategory,
+            requestedOperation = request.requestedOperation,
+            replayCheckRequest = ReplayCheckRequest(
+                messageId = request.header.messageId,
+                messageTimestampMillis = request.header.creationTimeMillis,
+                expirationTimeMillis = request.header.ttlExpiryMillis,
+            ),
+            rawCredentialEvidence = request.rawCredentialEvidenceBytes(),
+        )
+        return SecurityOutcome.Success(
+            GatewayDecryptionRequest(
+                verificationRequest = verificationRequest,
+                decryptionKey = request.decryptionKey,
+                encapsulatedDek = request.encapsulatedDek,
+                sealedPayload = request.sealedPayload,
+                hpkeContextInfo = request.hpkeContextInfoBytes(),
+                payloadAssociatedData = expectedAadBytes,
+            ),
+        )
+    }
+
+    private fun preCoordinatorRejected(failure: SecurityFailure): GatewayDecryptionOutcome.Rejected {
+        val outcome = SecurityVerificationOutcome(
+            signatureOutcome = SignatureOutcome.UNVERIFIED,
+            authorizationOutcome = AuthorizationOutcome.NOT_EVALUATED,
+            payloadDecryptionOutcome = PayloadDecryptionOutcome.NOT_ATTEMPTED,
+            replayOutcome = ReplayOutcome.NOT_CHECKED,
+            senderCategory = SenderCategory.UNKNOWN,
+            failure = failure,
+        )
+        return GatewayDecryptionOutcome.Rejected(
+            verificationOutcome = outcome,
+            securityReport = SecurityFailureSanitizer.toReport(outcome),
+        )
+    }
 
     override suspend fun verifyAndDecrypt(request: GatewayDecryptionRequest): GatewayDecryptionOutcome {
         // Stage 1-4: Verify signature, authorization, and mandatory replay state before touching gateway decryption keys.
         val verificationReport = coordinator.verify(request.verificationRequest)
         val preOutcome = verificationReport.outcome
-        if (!preOutcome.isSignatureValid ||
-            !preOutcome.isSenderAuthorized ||
-            preOutcome.replayOutcome != ReplayOutcome.CLEAR ||
-            preOutcome.failure != null
+        if (!preOutcome.isEligibleForRelayForwarding ||
+            preOutcome.payloadDecryptionOutcome != PayloadDecryptionOutcome.NOT_ATTEMPTED
         ) {
             return GatewayDecryptionOutcome.Rejected(
                 verificationOutcome = preOutcome,
@@ -193,9 +433,21 @@ class CoordinatorGatewayDecryptionPort(
         val dekMaterial = when (dekOutcome) {
             is SecurityOutcome.Success -> dekOutcome.value
             is SecurityOutcome.Failure -> {
+                val safeFailure = if (
+                    dekOutcome.failure.category == SecurityFailureCategory.CRYPTOGRAPHIC_OPERATION ||
+                    dekOutcome.failure.category == SecurityFailureCategory.AUTHENTICATION ||
+                    dekOutcome.failure.category == SecurityFailureCategory.KEY_MANAGEMENT
+                ) {
+                    dekOutcome.failure
+                } else {
+                    CryptographicOperationFailure(
+                        code = SecurityFailureCode.DECRYPTION_FAILED,
+                        safeMessage = "Gateway DEK decapsulation failed",
+                    )
+                }
                 val failedOutcome = preOutcome.copy(
                     payloadDecryptionOutcome = PayloadDecryptionOutcome.DECRYPTION_FAILED,
-                    failure = dekOutcome.failure,
+                    failure = safeFailure,
                 )
                 return GatewayDecryptionOutcome.Rejected(
                     verificationOutcome = failedOutcome,
