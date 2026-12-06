@@ -9,7 +9,9 @@ import android.security.keystore.StrongBoxUnavailableException
 import androidx.annotation.RequiresApi
 import com.resqnet.app.security.crypto.Ed25519PublicKeyCodec
 import com.resqnet.app.security.crypto.SignatureBytes
+import com.resqnet.app.security.crypto.SpkiParseOutcome
 import com.resqnet.app.security.crypto.TinkEd25519Support
+import com.resqnet.app.security.failure.AuthenticationFailure
 import com.resqnet.app.security.failure.CryptographicOperationFailure
 import com.resqnet.app.security.failure.KeyManagementFailure
 import com.resqnet.app.security.failure.SecurityFailureCode
@@ -340,6 +342,12 @@ internal class WrappedTinkEd25519Backend(
  * `HARDWARE_TEE` fallback) and `Signature.getInstance("Ed25519")`.
  */
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+internal data class KeystoreSigningKeyInfo(
+    val purposes: Int,
+    val securityLevel: Int?,
+)
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal class AndroidKeystoreEd25519Backend(
     private val keyStoreProvider: () -> KeyStore = {
         KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -354,6 +362,9 @@ internal class AndroidKeystoreEd25519Backend(
         )
             .setIsStrongBoxBacked(strongBox)
             .build()
+    },
+    private val keyInfoInspector: (PrivateKey) -> SecurityOutcome<KeystoreSigningKeyInfo> = { privateKey ->
+        readPlatformKeyInfo(privateKey)
     },
 ) : Ed25519SigningKeyBackend {
 
@@ -630,7 +641,21 @@ internal class AndroidKeystoreEd25519Backend(
                     ),
                 )
             return when (val inspectOutcome = inspectExistingKeystoreEntry(keyStore, handle)) {
-                is SecurityOutcome.Failure -> BackendCreationOutcome.Failed(inspectOutcome)
+                is SecurityOutcome.Failure -> {
+                    if (allowPartialCleanup) {
+                        if (!cleanupPartialAlias(keyStore, handle.alias.value)) {
+                            cleanupHandled = true
+                            cleanupFailedOutcome(handle.alias)
+                        } else {
+                            // Freshly created native Keystore entry lacks valid Ed25519 signing metadata on
+                            // this HAL; fall back cleanly to hardware-wrapped Tink Ed25519.
+                            cleanupHandled = true
+                            BackendCreationOutcome.AlgorithmUnsupported
+                        }
+                    } else {
+                        BackendCreationOutcome.Failed(inspectOutcome)
+                    }
+                }
 
                 is SecurityOutcome.Success -> {
                     creationCompleted = true
@@ -796,43 +821,25 @@ internal class AndroidKeystoreEd25519Backend(
                 message = "Keystore signing certificate public key is missing",
             )
 
-        val publicKey = when (val rawPubOutcome = Ed25519PublicKeyCodec.extractRawFromSpki(spkiBytes)) {
-            is SecurityOutcome.Success -> rawPubOutcome.value
-            is SecurityOutcome.Failure -> return keyManagementFailure(
+        val publicKey = when (val spkiOutcome = Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(spkiBytes)) {
+            is SpkiParseOutcome.Valid -> spkiOutcome.publicKey
+            is SpkiParseOutcome.UnsupportedAlgorithmOid -> return keyManagementFailure(
                 alias = handle.alias,
                 code = SecurityFailureCode.KEY_PURPOSE_MISMATCH,
                 message = "Existing Keystore asymmetric key is not an Ed25519 signing key",
             )
+            is SpkiParseOutcome.MalformedDer -> return SecurityOutcome.Failure(
+                AuthenticationFailure(
+                    code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                    safeMessage = spkiOutcome.safeMessage,
+                ),
+            )
         }
 
         val privateKey = entry.privateKey
-        val keyInfo = try {
-            val factory = KeyFactory.getInstance(privateKey.algorithm, KEYSTORE_PROVIDER)
-            factory.getKeySpec(privateKey, KeyInfo::class.java)
-        } catch (_: NoSuchAlgorithmException) {
-            return keyManagementFailure(
-                alias = handle.alias,
-                code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
-                message = "Android Keystore KeyInfo inspection is unavailable for signing key",
-            )
-        } catch (_: NoSuchProviderException) {
-            return keyManagementFailure(
-                alias = handle.alias,
-                code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
-                message = "Android Keystore provider is unavailable for KeyInfo inspection",
-            )
-        } catch (_: InvalidKeySpecException) {
-            return keyManagementFailure(
-                alias = handle.alias,
-                code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
-                message = "Unable to inspect Android Keystore signing key metadata",
-            )
-        } catch (_: ProviderException) {
-            return keyManagementFailure(
-                alias = handle.alias,
-                code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
-                message = "Android Keystore provider failure inspecting signing key metadata",
-            )
+        val keyInfo = when (val infoOutcome = keyInfoInspector(privateKey)) {
+            is SecurityOutcome.Failure -> return infoOutcome
+            is SecurityOutcome.Success -> infoOutcome.value
         }
 
         if ((keyInfo.purposes and KeyProperties.PURPOSE_SIGN) == 0) {
@@ -843,7 +850,7 @@ internal class AndroidKeystoreEd25519Backend(
             )
         }
 
-        val (protectionLevel, hardwareBacked) = classifySecurityLevel(keyInfo)
+        val (protectionLevel, hardwareBacked) = classifySecurityLevel(keyInfo.securityLevel)
         return SecurityOutcome.Success(
             LoadedKeystoreSigningKey(
                 privateKey = privateKey,
@@ -869,9 +876,6 @@ internal class AndroidKeystoreEd25519Backend(
             // Never infer hardware backing for SECURITY_LEVEL_UNKNOWN_SECURE or unknown/software tiers.
             else -> KeyProtectionLevel.KEYSTORE_WRAPPED_SOFTWARE to false
         }
-
-    private fun classifySecurityLevel(keyInfo: KeyInfo): Pair<KeyProtectionLevel, Boolean> =
-        classifySecurityLevel(keyInfo.securityLevel)
 
     private fun openKeyStoreOrNull(): KeyStore? =
         try {
@@ -928,5 +932,48 @@ internal class AndroidKeystoreEd25519Backend(
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ED25519_ALGORITHM = "Ed25519"
+
+        private fun readPlatformKeyInfo(privateKey: PrivateKey): SecurityOutcome<KeystoreSigningKeyInfo> = try {
+            val factory = KeyFactory.getInstance(privateKey.algorithm, KEYSTORE_PROVIDER)
+            val keyInfo = factory.getKeySpec(privateKey, KeyInfo::class.java)
+            SecurityOutcome.Success(
+                KeystoreSigningKeyInfo(
+                    purposes = keyInfo.purposes,
+                    securityLevel = keyInfo.securityLevel,
+                ),
+            )
+        } catch (_: NoSuchAlgorithmException) {
+            SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
+                    safeMessage = "Android Keystore KeyInfo inspection is unavailable for signing key",
+                    keyRole = KeyRole.SIGNING,
+                ),
+            )
+        } catch (_: NoSuchProviderException) {
+            SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
+                    safeMessage = "Android Keystore provider is unavailable for KeyInfo inspection",
+                    keyRole = KeyRole.SIGNING,
+                ),
+            )
+        } catch (_: InvalidKeySpecException) {
+            SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
+                    safeMessage = "Unable to inspect Android Keystore signing key metadata",
+                    keyRole = KeyRole.SIGNING,
+                ),
+            )
+        } catch (_: ProviderException) {
+            SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
+                    safeMessage = "Android Keystore provider failure inspecting signing key metadata",
+                    keyRole = KeyRole.SIGNING,
+                ),
+            )
+        }
     }
 }

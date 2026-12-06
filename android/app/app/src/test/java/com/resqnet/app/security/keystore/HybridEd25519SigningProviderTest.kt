@@ -1106,4 +1106,182 @@ class HybridEd25519SigningProviderTest {
             return SecurityOutcome.Success(SignatureBytes(sig))
         }
     }
+
+    @Test
+    fun freshlyGeneratedKeyLackingSigningPurposeCleansPartialAliasAndFallsBackToWrappedTink() = runBlocking {
+        val entries = ConcurrentHashMap<String, KeyStore.Entry>()
+        val deletedAliases = Collections.synchronizedList(mutableListOf<String>())
+        val spi = object : KeyStoreSpi() {
+            override fun engineGetKey(alias: String, password: CharArray?): Key? = null
+            override fun engineGetCertificateChain(alias: String): Array<Certificate>? = null
+            override fun engineGetCertificate(alias: String): Certificate? = null
+            override fun engineGetCreationDate(alias: String): Date? = null
+            override fun engineSetKeyEntry(alias: String, key: Key, password: CharArray?, chain: Array<out Certificate>?) {}
+            override fun engineSetKeyEntry(alias: String, key: ByteArray?, chain: Array<out Certificate>?) {}
+            override fun engineSetCertificateEntry(alias: String, cert: Certificate?) {}
+            override fun engineDeleteEntry(alias: String) {
+                deletedAliases.add(alias)
+                entries.remove(alias)
+            }
+            override fun engineAliases(): Enumeration<String> = Collections.enumeration(entries.keys.toList())
+            override fun engineContainsAlias(alias: String): Boolean = entries.containsKey(alias)
+            override fun engineSize(): Int = entries.size
+            override fun engineIsKeyEntry(alias: String): Boolean = entries.containsKey(alias)
+            override fun engineIsCertificateEntry(alias: String): Boolean = false
+            override fun engineGetCertificateAlias(cert: Certificate?): String? = null
+            override fun engineStore(stream: OutputStream?, password: CharArray?) {}
+            override fun engineLoad(stream: InputStream?, password: CharArray?) {}
+            override fun engineGetEntry(alias: String, protParam: KeyStore.ProtectionParameter?): KeyStore.Entry? =
+                entries[alias]
+        }
+        val fakeKeyStore = object : KeyStore(spi, FakeProvider(), "FakeKeyStore") {}.apply { load(null) }
+
+        val rawPair = TinkEd25519Support.generateRawKeyPair()
+        val spkiWithNull = byteArrayOf(
+            0x30, 0x2C,
+            0x30, 0x07,
+            0x06, 0x03, 0x2B, 0x65, 0x70,
+            0x05, 0x00,
+            0x03, 0x21, 0x00,
+        ) + rawPair.rawPublicKeyBytes
+        val fakeEdPub = object : PublicKey {
+            override fun getAlgorithm(): String = "EdDSA"
+            override fun getFormat(): String = "X.509"
+            override fun getEncoded(): ByteArray = spkiWithNull
+        }
+        val fakeEdPriv = object : PrivateKey {
+            override fun getAlgorithm(): String = "EdDSA"
+            override fun getFormat(): String? = null
+            override fun getEncoded(): ByteArray? = null
+        }
+        val fakeCert = object : X509Certificate() {
+            override fun getEncoded(): ByteArray = spkiWithNull
+            override fun getPublicKey(): PublicKey = fakeEdPub
+            override fun getVersion(): Int = 3
+            override fun getSerialNumber(): java.math.BigInteger = java.math.BigInteger.ONE
+            override fun getIssuerDN(): java.security.Principal? = null
+            override fun getSubjectDN(): java.security.Principal? = null
+            override fun getNotBefore(): Date = Date(0)
+            override fun getNotAfter(): Date = Date(0)
+            override fun getTBSCertificate(): ByteArray = ByteArray(0)
+            override fun getSignature(): ByteArray = ByteArray(0)
+            override fun getSigAlgName(): String = "Ed25519"
+            override fun getSigAlgOID(): String = "1.3.101.112"
+            override fun getSigAlgParams(): ByteArray? = null
+            override fun getIssuerUniqueID(): BooleanArray? = null
+            override fun getSubjectUniqueID(): BooleanArray? = null
+            override fun getKeyUsage(): BooleanArray? = null
+            override fun getBasicConstraints(): Int = -1
+            override fun verify(key: PublicKey?) {}
+            override fun verify(key: PublicKey?, sigProvider: String?) {}
+            override fun toString(): String = "FakeEd25519Cert"
+            override fun checkValidity() {}
+            override fun checkValidity(date: Date?) {}
+            override fun getCriticalExtensionOIDs(): MutableSet<String>? = null
+            override fun getNonCriticalExtensionOIDs(): MutableSet<String>? = null
+            override fun getExtensionValue(oid: String?): ByteArray? = null
+            override fun hasUnsupportedCriticalExtension(): Boolean = false
+        }
+
+        val brokenHalGen = object : KeyPairGenerator("Ed25519") {
+            private var alias = ""
+            override fun initialize(params: AlgorithmParameterSpec?) {
+                alias = (params as TestEd25519Spec).alias
+            }
+
+            override fun generateKeyPair(): KeyPair {
+                entries[alias] = KeyStore.PrivateKeyEntry(fakeEdPriv, arrayOf(fakeCert))
+                return KeyPair(fakeEdPub, fakeEdPriv)
+            }
+        }
+
+        // Simulate HAL returning KeyInfo without PURPOSE_SIGN on freshly created key (e.g. Android 15 OEM KeyMint quirk)
+        val brokenKeystoreBackend = AndroidKeystoreEd25519Backend(
+            keyStoreProvider = { fakeKeyStore },
+            keyPairGeneratorProvider = { brokenHalGen },
+            specFactory = { alias, strongBox -> TestEd25519Spec(alias, strongBox) },
+            keyInfoInspector = {
+                SecurityOutcome.Success(
+                    KeystoreSigningKeyInfo(
+                        purposes = 0, // missing PURPOSE_SIGN
+                        securityLevel = KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                    ),
+                )
+            },
+        )
+
+        val storageDir = tempFolder.newFolder("fallback_wrapped")
+        val wrappingProvider = SoftwareAesGcmKeyProtectionProvider()
+        val hybrid = HybridEd25519SigningProvider(
+            keyProtectionProvider = wrappingProvider,
+            recordStore = FileSigningKeyRecordStore(storageDir),
+            apiLevelProvider = { 35 },
+            keystoreBackendProvider = { brokenKeystoreBackend },
+        )
+
+        val freshHandle = SigningKeyHandle(KeyAlias("oppo.android15.sos.ed25519"))
+        val created = hybrid.getOrCreateSigningKey(freshHandle)
+        assertTrue("Expected wrapped fallback creation to succeed", created is SecurityOutcome.Success)
+        val descriptor = (created as SecurityOutcome.Success).value
+        assertEquals(KeyProtectionLevel.KEYSTORE_WRAPPED_SOFTWARE, descriptor.protectionLevel)
+        assertFalse("Fresh broken Keystore alias must be cleaned up", fakeKeyStore.containsAlias(freshHandle.alias.value))
+        assertTrue(deletedAliases.contains(freshHandle.alias.value))
+
+        // Sign via wrapped fallback and verify under standard TinkEd25519SignatureVerifier
+        val msg = "RESQNET-WRAPPED-INTEROP".encodeToByteArray()
+        val sig = (hybrid.sign(freshHandle, msg) as SecurityOutcome.Success).value
+        assertEquals(64, sig.sizeBytes)
+        assertEquals(SignatureVerificationStatus.VALID, verifier.verify(descriptor.publicKey, msg, sig).status)
+
+        // Contrast: pre-existing incompatible alias (e.g. missing PURPOSE_SIGN or malformed SPKI) is NEVER deleted
+        val preexistingAlias = "preexisting.broken"
+        entries[preexistingAlias] = KeyStore.PrivateKeyEntry(fakeEdPriv, arrayOf(fakeCert))
+        val preHandle = SigningKeyHandle(KeyAlias(preexistingAlias))
+        val preRes = hybrid.getOrCreateSigningKey(preHandle)
+        assertTrue(preRes is SecurityOutcome.Failure)
+        assertEquals(SecurityFailureCode.KEY_PURPOSE_MISMATCH, (preRes as SecurityOutcome.Failure).failure.code)
+        assertTrue("Pre-existing alias must be preserved", fakeKeyStore.containsAlias(preexistingAlias))
+
+        // Malformed DER on pre-existing alias maps to MALFORMED_CRYPTOGRAPHIC_INPUT rather than KEY_PURPOSE_MISMATCH
+        val malformedCert = object : X509Certificate() {
+            override fun getEncoded(): ByteArray = byteArrayOf(0x30, 0x03, 0x01, 0x02, 0x03)
+            override fun getPublicKey(): PublicKey = object : PublicKey {
+                override fun getAlgorithm(): String = "EdDSA"
+                override fun getFormat(): String = "X.509"
+                override fun getEncoded(): ByteArray = byteArrayOf(0x30, 0x03, 0x01, 0x02, 0x03)
+            }
+            override fun getVersion(): Int = 3
+            override fun getSerialNumber(): java.math.BigInteger = java.math.BigInteger.ONE
+            override fun getIssuerDN(): java.security.Principal? = null
+            override fun getSubjectDN(): java.security.Principal? = null
+            override fun getNotBefore(): Date = Date(0)
+            override fun getNotAfter(): Date = Date(0)
+            override fun getTBSCertificate(): ByteArray = ByteArray(0)
+            override fun getSignature(): ByteArray = ByteArray(0)
+            override fun getSigAlgName(): String = "Ed25519"
+            override fun getSigAlgOID(): String = "1.3.101.112"
+            override fun getSigAlgParams(): ByteArray? = null
+            override fun getIssuerUniqueID(): BooleanArray? = null
+            override fun getSubjectUniqueID(): BooleanArray? = null
+            override fun getKeyUsage(): BooleanArray? = null
+            override fun getBasicConstraints(): Int = -1
+            override fun verify(key: PublicKey?) {}
+            override fun verify(key: PublicKey?, sigProvider: String?) {}
+            override fun toString(): String = "MalformedCert"
+            override fun checkValidity() {}
+            override fun checkValidity(date: Date?) {}
+            override fun getCriticalExtensionOIDs(): MutableSet<String>? = null
+            override fun getNonCriticalExtensionOIDs(): MutableSet<String>? = null
+            override fun getExtensionValue(oid: String?): ByteArray? = null
+            override fun hasUnsupportedCriticalExtension(): Boolean = false
+        }
+        entries["preexisting.malformed.spki"] = KeyStore.PrivateKeyEntry(fakeEdPriv, arrayOf(malformedCert))
+        val malformedInspect = brokenKeystoreBackend.getSigningKeyDescriptor(SigningKeyHandle(KeyAlias("preexisting.malformed.spki")))
+        assertTrue(malformedInspect is SecurityOutcome.Failure)
+        assertEquals(
+            SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+            (malformedInspect as SecurityOutcome.Failure).failure.code,
+        )
+        rawPair.privateSeedBytes.fill(0)
+    }
 }

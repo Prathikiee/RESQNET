@@ -95,4 +95,39 @@ class Ed25519PublicKeyCodecTest {
             assertEquals(SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT, (encodeOutcome as SecurityOutcome.Failure).failure.code)
         }
     }
+
+    @Test
+    fun extractRawFromSpkiDetailedAcceptsNullParameterVariantAndDistinguishesWrongOidVsMalformedDer() {
+        val raw = ByteArray(32) { (it + 7).toByte() }
+        val expected = SigningPublicKey(raw)
+
+        // Variant A: RFC 8410 standard 44-byte SPKI (absent parameters)
+        val standardSpki = (Ed25519PublicKeyCodec.encodeSpkiFromRaw(expected) as SecurityOutcome.Success).value
+        val standardDetailed = Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(standardSpki)
+        assertTrue(standardDetailed is SpkiParseOutcome.Valid)
+        assertEquals(expected, (standardDetailed as SpkiParseOutcome.Valid).publicKey)
+
+        // Variant B: Valid ASN.1 DER Ed25519 SPKI with explicit ASN.1 NULL (05 00) parameters
+        val spkiWithNullParam = byteArrayOf(
+            0x30, 0x2C,
+            0x30, 0x07,
+            0x06, 0x03, 0x2B, 0x65, 0x70,
+            0x05, 0x00,
+            0x03, 0x21, 0x00,
+        ) + raw
+        val nullParamDetailed = Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(spkiWithNullParam)
+        assertTrue(nullParamDetailed is SpkiParseOutcome.Valid)
+        assertEquals(expected, (nullParamDetailed as SpkiParseOutcome.Valid).publicKey)
+        assertEquals(SecurityOutcome.Success(expected), Ed25519PublicKeyCodec.extractRawFromSpki(spkiWithNullParam))
+
+        // Variant C: Valid SPKI structure with wrong algorithm OID (e.g., X25519 OID 1.3.101.110)
+        val wrongOidSpki = standardSpki.copyOf().apply { this[8] = 0x6E }
+        assertTrue(Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(wrongOidSpki) is SpkiParseOutcome.UnsupportedAlgorithmOid)
+
+        // Variant D: Malformed ASN.1 DER (trailing byte or non-zero unused bits in BIT STRING)
+        val nonZeroUnusedBits = standardSpki.copyOf().apply { this[11] = 0x01 }
+        assertTrue(Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(nonZeroUnusedBits) is SpkiParseOutcome.MalformedDer)
+        val trailingByte = standardSpki + byteArrayOf(0x00)
+        assertTrue(Ed25519PublicKeyCodec.extractRawFromSpkiDetailed(trailingByte) is SpkiParseOutcome.MalformedDer)
+    }
 }
