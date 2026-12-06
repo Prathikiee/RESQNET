@@ -1,6 +1,7 @@
 package com.resqnet.app.dtn.db
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.room.Room
 
 /**
@@ -26,6 +27,14 @@ object DtnDatabaseProvider {
         )
             .addMigrations(DtnDatabase.MIGRATION_1_2, DtnDatabase.MIGRATION_2_3)
             .build()
+    }
+
+    @VisibleForTesting
+    internal fun resetForTesting() {
+        synchronized(this) {
+            INSTANCE?.close()
+            INSTANCE = null
+        }
     }
 
     const val DATABASE_NAME: String = "resqnet_dtn.db"

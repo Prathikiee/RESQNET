@@ -473,6 +473,314 @@ class DtnPersistenceInstrumentedTest {
         val qm = DtnQueueManager(migratedDb, currentTimeMillis = { 10_000L })
         val pending = qm.getPendingEnvelopesForTransmission(limit = 10)
         assertEquals(listOf("art-v1-msg"), pending.map { it.messageId })
+        closeTempDatabase(migratedDb)
+    }
+
+    @Test
+    fun databaseMigrationV2ToV3_preservesRecordsAddsNullableColumnsPersistsV3AndMatchesExportedSchema() = runBlocking {
+        val dbName = newTempDbName("mig_v2_v3")
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val legacyNonce = ByteArray(12) { 0x11 }
+        val legacyTag = ByteArray(16) { 0x22 }
+        val legacySig = ByteArray(64) { 0x33 }
+        val legacyPayload = ByteArray(24) { 0x44 }
+        val legacyRaw = ByteArray(96) { 0x55 }
+
+        // 1. Create authentic SQLite v2 database matching exact v2 schema before Room MIGRATION_2_3.
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            rawDb.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `dtn_envelopes` (
+                    `message_id` TEXT NOT NULL,
+                    `protocol_version` INTEGER NOT NULL,
+                    `sender_identity` TEXT NOT NULL,
+                    `creation_time` INTEGER NOT NULL,
+                    `ttl_expiry` INTEGER NOT NULL,
+                    `priority` INTEGER NOT NULL,
+                    `coarse_category` INTEGER NOT NULL,
+                    `location_flag` INTEGER NOT NULL,
+                    `nonce_iv` BLOB NOT NULL,
+                    `auth_tag` BLOB NOT NULL,
+                    `signature` BLOB NOT NULL,
+                    `encrypted_payload` BLOB NOT NULL,
+                    `raw_envelope_bytes` BLOB NOT NULL,
+                    `delivery_state` TEXT NOT NULL,
+                    `retry_count` INTEGER NOT NULL,
+                    `last_attempt_time` INTEGER NOT NULL,
+                    `next_retry_time` INTEGER,
+                    `created_at_local` INTEGER NOT NULL,
+                    PRIMARY KEY(`message_id`)
+                )
+                """.trimIndent(),
+            )
+            rawDb.execSQL("CREATE INDEX IF NOT EXISTS `idx_dtn_priority_ttl` ON `dtn_envelopes` (`priority`, `ttl_expiry`)")
+            rawDb.execSQL("CREATE INDEX IF NOT EXISTS `idx_dtn_state` ON `dtn_envelopes` (`delivery_state`)")
+            rawDb.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `dtn_dedup_cache` (
+                    `message_id` TEXT NOT NULL,
+                    `first_seen_time` INTEGER NOT NULL,
+                    `expires_at` INTEGER,
+                    PRIMARY KEY(`message_id`)
+                )
+                """.trimIndent(),
+            )
+            rawDb.execSQL("CREATE INDEX IF NOT EXISTS `idx_dedup_expiry` ON `dtn_dedup_cache` (`expires_at`)")
+
+            // 2. Insert representative v2 records (with non-null and null next_retry_time + dedup rows).
+            rawDb.execSQL(
+                """
+                INSERT INTO `dtn_envelopes` (
+                    message_id, protocol_version, sender_identity, creation_time, ttl_expiry,
+                    priority, coarse_category, location_flag, nonce_iv, auth_tag, signature,
+                    encrypted_payload, raw_envelope_bytes, delivery_state, retry_count,
+                    last_attempt_time, next_retry_time, created_at_local
+                ) VALUES (
+                    ?, 1, ?, 2000, 120000, 2, 0, 1, ?, ?, ?, ?, ?, 'QUEUED_OFFLINE', 1, 3000, 9500, 2000
+                )
+                """.trimIndent(),
+                arrayOf<Any>(
+                    "art-v2-queued",
+                    "sender-v2-queued",
+                    legacyNonce,
+                    legacyTag,
+                    legacySig,
+                    legacyPayload,
+                    legacyRaw,
+                ),
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO `dtn_envelopes` (
+                    message_id, protocol_version, sender_identity, creation_time, ttl_expiry,
+                    priority, coarse_category, location_flag, nonce_iv, auth_tag, signature,
+                    encrypted_payload, raw_envelope_bytes, delivery_state, retry_count,
+                    last_attempt_time, next_retry_time, created_at_local
+                ) VALUES (
+                    ?, 1, ?, 2500, 150000, 1, 0, 0, ?, ?, ?, ?, ?, 'FORWARDED_TO_PEER', 0, 4000, NULL, 2500
+                )
+                """.trimIndent(),
+                arrayOf<Any?>(
+                    "art-v2-forwarded",
+                    "sender-v2-forwarded",
+                    legacyNonce,
+                    legacyTag,
+                    legacySig,
+                    legacyPayload,
+                    legacyRaw,
+                ),
+            )
+            rawDb.execSQL(
+                "INSERT INTO `dtn_dedup_cache` (message_id, first_seen_time, expires_at) VALUES ('art-v2-queued', 2000, 120000)",
+            )
+            rawDb.execSQL(
+                "INSERT INTO `dtn_dedup_cache` (message_id, first_seen_time, expires_at) VALUES ('art-v2-forwarded', 2500, 150000)",
+            )
+            rawDb.version = 2
+        } finally {
+            rawDb.close()
+        }
+
+        // 3. Open through Room builder registering production MIGRATION_2_3 (and MIGRATION_1_2, matching DtnDatabaseProvider).
+        val migratedDb = openTempDatabase(dbName)
+
+        // 4 & 5. Verify existing v2 records are intact and new v3 columns are NULL for pre-v3 rows.
+        val migratedQueued = migratedDb.envelopeDao().getEnvelopeById("art-v2-queued")
+        assertNotNull(migratedQueued)
+        assertEquals(1, migratedQueued?.protocolVersion)
+        assertEquals("sender-v2-queued", migratedQueued?.senderIdentity)
+        assertEquals(2000L, migratedQueued?.creationTime)
+        assertEquals(120_000L, migratedQueued?.ttlExpiry)
+        assertEquals(DtnPriority.CRITICAL.rawValue, migratedQueued?.priority)
+        assertEquals(DtnDeliveryState.QUEUED_OFFLINE.name, migratedQueued?.deliveryState)
+        assertEquals(1, migratedQueued?.retryCount)
+        assertEquals(3000L, migratedQueued?.lastAttemptTime)
+        assertEquals(9500L, migratedQueued?.nextRetryTime)
+        assertArrayEquals(legacyNonce, migratedQueued?.nonceIv)
+        assertArrayEquals(legacyTag, migratedQueued?.authTag)
+        assertArrayEquals(legacySig, migratedQueued?.signature)
+        assertArrayEquals(legacyPayload, migratedQueued?.encryptedPayload)
+        assertArrayEquals(legacyRaw, migratedQueued?.rawEnvelopeBytes)
+        assertNull(migratedQueued?.recipientKeyId)
+        assertNull(migratedQueued?.encapsulatedDek)
+        assertFalse(DtnEnvelope.fromEntity(migratedQueued!!).hasValidDec03EncapsulationMetadata())
+
+        val migratedForwarded = migratedDb.envelopeDao().getEnvelopeById("art-v2-forwarded")
+        assertNotNull(migratedForwarded)
+        assertEquals(DtnDeliveryState.FORWARDED_TO_PEER.name, migratedForwarded?.deliveryState)
+        assertNull(migratedForwarded?.nextRetryTime)
+        assertNull(migratedForwarded?.recipientKeyId)
+        assertNull(migratedForwarded?.encapsulatedDek)
+
+        assertNotNull(migratedDb.dedupDao().getRecordById("art-v2-queued"))
+        assertNotNull(migratedDb.dedupDao().getRecordById("art-v2-forwarded"))
+
+        val sqliteDb = migratedDb.openHelper.writableDatabase
+        sqliteDb.query(
+            "SELECT recipient_key_id, encapsulated_dek FROM dtn_envelopes WHERE message_id = ?",
+            arrayOf("art-v2-queued"),
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertTrue(cursor.isNull(0))
+            assertTrue(cursor.isNull(1))
+        }
+
+        // 8. Verify exported v3 schema: version, identity hash, columns, nullability, PKs, and indexes.
+        sqliteDb.query("PRAGMA user_version").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(3, cursor.getInt(0))
+        }
+        sqliteDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("b48870b2b588171fa9cd0da508851744", cursor.getString(0))
+        }
+
+        data class ColumnMeta(val type: String, val notNull: Int, val pk: Int)
+
+        val actualEnvelopeColumns = linkedMapOf<String, ColumnMeta>()
+        sqliteDb.query("PRAGMA table_info(`dtn_envelopes`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            val typeIdx = cursor.getColumnIndexOrThrow("type")
+            val notNullIdx = cursor.getColumnIndexOrThrow("notnull")
+            val pkIdx = cursor.getColumnIndexOrThrow("pk")
+            while (cursor.moveToNext()) {
+                actualEnvelopeColumns[cursor.getString(nameIdx)] = ColumnMeta(
+                    type = cursor.getString(typeIdx),
+                    notNull = cursor.getInt(notNullIdx),
+                    pk = cursor.getInt(pkIdx),
+                )
+            }
+        }
+        val expectedEnvelopeColumns = linkedMapOf(
+            "message_id" to ColumnMeta("TEXT", 1, 1),
+            "protocol_version" to ColumnMeta("INTEGER", 1, 0),
+            "sender_identity" to ColumnMeta("TEXT", 1, 0),
+            "creation_time" to ColumnMeta("INTEGER", 1, 0),
+            "ttl_expiry" to ColumnMeta("INTEGER", 1, 0),
+            "priority" to ColumnMeta("INTEGER", 1, 0),
+            "coarse_category" to ColumnMeta("INTEGER", 1, 0),
+            "location_flag" to ColumnMeta("INTEGER", 1, 0),
+            "nonce_iv" to ColumnMeta("BLOB", 1, 0),
+            "auth_tag" to ColumnMeta("BLOB", 1, 0),
+            "signature" to ColumnMeta("BLOB", 1, 0),
+            "encrypted_payload" to ColumnMeta("BLOB", 1, 0),
+            "raw_envelope_bytes" to ColumnMeta("BLOB", 1, 0),
+            "delivery_state" to ColumnMeta("TEXT", 1, 0),
+            "retry_count" to ColumnMeta("INTEGER", 1, 0),
+            "last_attempt_time" to ColumnMeta("INTEGER", 1, 0),
+            "next_retry_time" to ColumnMeta("INTEGER", 0, 0),
+            "created_at_local" to ColumnMeta("INTEGER", 1, 0),
+            "recipient_key_id" to ColumnMeta("TEXT", 0, 0),
+            "encapsulated_dek" to ColumnMeta("BLOB", 0, 0),
+        )
+        assertEquals(expectedEnvelopeColumns, actualEnvelopeColumns)
+
+        val actualDedupColumns = linkedMapOf<String, ColumnMeta>()
+        sqliteDb.query("PRAGMA table_info(`dtn_dedup_cache`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            val typeIdx = cursor.getColumnIndexOrThrow("type")
+            val notNullIdx = cursor.getColumnIndexOrThrow("notnull")
+            val pkIdx = cursor.getColumnIndexOrThrow("pk")
+            while (cursor.moveToNext()) {
+                actualDedupColumns[cursor.getString(nameIdx)] = ColumnMeta(
+                    type = cursor.getString(typeIdx),
+                    notNull = cursor.getInt(notNullIdx),
+                    pk = cursor.getInt(pkIdx),
+                )
+            }
+        }
+        val expectedDedupColumns = linkedMapOf(
+            "message_id" to ColumnMeta("TEXT", 1, 1),
+            "first_seen_time" to ColumnMeta("INTEGER", 1, 0),
+            "expires_at" to ColumnMeta("INTEGER", 0, 0),
+        )
+        assertEquals(expectedDedupColumns, actualDedupColumns)
+
+        val envelopeIndexes = linkedMapOf<String, Pair<Int, List<String>>>()
+        sqliteDb.query("PRAGMA index_list(`dtn_envelopes`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            val uniqueIdx = cursor.getColumnIndexOrThrow("unique")
+            while (cursor.moveToNext()) {
+                val indexName = cursor.getString(nameIdx)
+                val isUnique = cursor.getInt(uniqueIdx)
+                if (!indexName.startsWith("sqlite_autoindex_")) {
+                    val cols = mutableListOf<String>()
+                    sqliteDb.query("PRAGMA index_info(`$indexName`)").use { infoCursor ->
+                        val colNameIdx = infoCursor.getColumnIndexOrThrow("name")
+                        while (infoCursor.moveToNext()) {
+                            cols += infoCursor.getString(colNameIdx)
+                        }
+                    }
+                    envelopeIndexes[indexName] = isUnique to cols
+                }
+            }
+        }
+        assertEquals(
+            mapOf(
+                "idx_dtn_priority_ttl" to (0 to listOf("priority", "ttl_expiry")),
+                "idx_dtn_state" to (0 to listOf("delivery_state")),
+            ),
+            envelopeIndexes,
+        )
+
+        val dedupIndexes = linkedMapOf<String, Pair<Int, List<String>>>()
+        sqliteDb.query("PRAGMA index_list(`dtn_dedup_cache`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            val uniqueIdx = cursor.getColumnIndexOrThrow("unique")
+            while (cursor.moveToNext()) {
+                val indexName = cursor.getString(nameIdx)
+                val isUnique = cursor.getInt(uniqueIdx)
+                if (!indexName.startsWith("sqlite_autoindex_")) {
+                    val cols = mutableListOf<String>()
+                    sqliteDb.query("PRAGMA index_info(`$indexName`)").use { infoCursor ->
+                        val colNameIdx = infoCursor.getColumnIndexOrThrow("name")
+                        while (infoCursor.moveToNext()) {
+                            cols += infoCursor.getString(colNameIdx)
+                        }
+                    }
+                    dedupIndexes[indexName] = isUnique to cols
+                }
+            }
+        }
+        assertEquals(
+            mapOf("idx_dedup_expiry" to (0 to listOf("expires_at"))),
+            dedupIndexes,
+        )
+
+        // 6 & 7. Insert a new v3 record with recipient_key_id and encapsulated_dek and verify persistence across reopen.
+        val expectedDek = ByteArray(80) { (it + 1).toByte() }
+        val v3Envelope = createSampleEnvelope(
+            messageId = "art-v3-sealed-1",
+            priority = DtnPriority.CRITICAL,
+            ttlExpiry = 130_000L,
+            creationTime = 10_000L,
+        ).copy(
+            recipientKeyId = "gw-v3-art-key-1",
+            encapsulatedDek = expectedDek,
+        )
+        val queueManager = DtnQueueManager(migratedDb, currentTimeMillis = { 10_000L })
+        assertTrue(queueManager.enqueueOutboundEnvelope(v3Envelope) is DtnOutboundEnqueueResult.Enqueued)
+        // Verify PRIMARY KEY constraint rejects duplicate message_id insert on migrated table
+        assertEquals(-1L, migratedDb.envelopeDao().insertEnvelope(v3Envelope.toEntity()))
+        closeTempDatabase(migratedDb)
+
+        val reopenedV3Db = openTempDatabase(dbName)
+        val persistedV3 = reopenedV3Db.envelopeDao().getEnvelopeById("art-v3-sealed-1")
+        assertNotNull(persistedV3)
+        assertEquals("gw-v3-art-key-1", persistedV3?.recipientKeyId)
+        assertArrayEquals(expectedDek, persistedV3?.encapsulatedDek)
+        assertTrue(DtnEnvelope.fromEntity(persistedV3!!).hasValidDec03EncapsulationMetadata())
+        assertNotNull(reopenedV3Db.dedupDao().getRecordById("art-v3-sealed-1"))
+
+        val bridge: DtnTransportBridge = DtnQueueManager(reopenedV3Db, currentTimeMillis = { 10_000L })
+        val pendingAfterMigration = bridge.getPendingEnvelopesForTransmission(limit = 10)
+        assertEquals(listOf("art-v2-queued", "art-v3-sealed-1"), pendingAfterMigration.map { it.messageId })
+
+        closeTempDatabase(reopenedV3Db)
+        deleteTempDatabaseFiles(dbName)
     }
 
     private fun newTempDbName(label: String): String {
