@@ -15,13 +15,21 @@ import androidx.compose.runtime.getValue
 import androidx.core.app.ActivityCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import com.resqnet.app.domain.sos.SosDraftFactory
 import com.resqnet.app.location.AndroidLocationProvider
+import com.resqnet.app.security.config.TrustConfigurationMode
+import com.resqnet.app.security.config.TrustStatusSnapshot
+import com.resqnet.app.security.failure.SecurityOutcome
 import com.resqnet.app.security.integration.FailClosedSosSubmissionGateway
+import com.resqnet.app.ui.gateway.GatewayUiState
 import com.resqnet.app.ui.mesh.MeshPermissionController
 import com.resqnet.app.ui.sos.SOSHomeScreen
 import com.resqnet.app.ui.sos.SosViewModel
 import com.resqnet.app.ui.theme.ResqnetTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import java.net.InetAddress
 
 class MainActivity : ComponentActivity() {
     private val sosViewModel: SosViewModel by viewModels {
@@ -64,12 +72,38 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+    private val gatewayStatusNote = MutableStateFlow<String?>(null)
+    private val localGatewayRunningFlow = MutableStateFlow(false)
+    private val localGatewayPortFlow = MutableStateFlow<Int?>(null)
+    private val remoteGatewayUrlFlow = MutableStateFlow("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val app = applicationContext as? DtnResqnetApplication
+        localGatewayRunningFlow.value = app?.localGatewayHttpServer?.isRunning() == true
+        localGatewayPortFlow.value = app?.localGatewayHttpServer?.boundPort()
+        remoteGatewayUrlFlow.value = app?.getConfiguredRemoteGatewayUrl().orEmpty()
 
         setContent {
             ResqnetTheme {
                 val meshUiState by meshPermissionController.uiState.collectAsState()
+                val trustStatus by (app?.trustStatus ?: MutableStateFlow(
+                    TrustStatusSnapshot(
+                        mode = TrustConfigurationMode.PRODUCTION_FAIL_CLOSED,
+                        isDebugBuild = BuildConfig.DEBUG,
+                        isEncryptionProvisioned = false,
+                        activeRecipientKeyId = null,
+                        activeOrigin = null,
+                        localGatewayDecryptionReady = false,
+                        statusSummary = "Production fail-closed · Application uninitialized",
+                    ),
+                )).collectAsState()
+                val gwRunning by localGatewayRunningFlow.collectAsState()
+                val gwPort by localGatewayPortFlow.collectAsState()
+                val remoteUrl by remoteGatewayUrlFlow.collectAsState()
+                val gwNote by gatewayStatusNote.collectAsState()
+
                 SOSHomeScreen(
                     viewModel = sosViewModel,
                     meshUiState = meshUiState,
@@ -81,6 +115,70 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestMeshPermissions = ::requestMeshPermissionsFromUser,
                     onOpenMeshSettings = ::openMeshAppSettings,
+                    gatewayUiState = GatewayUiState(
+                        trustStatus = trustStatus,
+                        localGatewayRunning = gwRunning,
+                        localGatewayPort = gwPort,
+                        configuredRemoteGatewayUrl = remoteUrl,
+                        lastStatusNote = gwNote,
+                    ),
+                    onEnableLocalDemoTrust = {
+                        lifecycleScope.launch {
+                            when (val outcome = app?.enableLocalDemoTrustMode()) {
+                                is SecurityOutcome.Success ->
+                                    gatewayStatusNote.value = "Local Demo keys provisioned (Keystore-wrapped, debug-only)."
+                                is SecurityOutcome.Failure ->
+                                    gatewayStatusNote.value = outcome.failure.safeMessage
+                                null -> gatewayStatusNote.value = "Application uninitialized"
+                            }
+                        }
+                    },
+                    onClearLocalDemoTrust = {
+                        lifecycleScope.launch {
+                            app?.clearLocalDemoTrustMode()
+                            gatewayStatusNote.value = "Cleared Local Demo keys; production fail-closed restored."
+                        }
+                    },
+                    onToggleLocalGatewayServer = { enabled ->
+                        if (enabled) {
+                            val boundPort = app?.startLocalGatewayServer(
+                                bindAddress = InetAddress.getByName("0.0.0.0"),
+                            )
+                            localGatewayRunningFlow.value = boundPort != null
+                            localGatewayPortFlow.value = boundPort
+                            gatewayStatusNote.value = if (boundPort != null) {
+                                "Embedded Gateway HTTP server listening on port $boundPort."
+                            } else {
+                                "Failed to start Embedded Gateway HTTP server."
+                            }
+                        } else {
+                            app?.stopLocalGatewayServer()
+                            localGatewayRunningFlow.value = false
+                            localGatewayPortFlow.value = null
+                            gatewayStatusNote.value = "Embedded Gateway HTTP server stopped."
+                        }
+                    },
+                    onSaveRemoteGatewayUrl = { url ->
+                        app?.setConfiguredRemoteGatewayUrl(url)
+                        val saved = app?.getConfiguredRemoteGatewayUrl().orEmpty()
+                        remoteGatewayUrlFlow.value = saved
+                        gatewayStatusNote.value = if (saved.isNotEmpty()) {
+                            "Remote Gateway URL set to $saved."
+                        } else {
+                            "Cleared remote Gateway URL."
+                        }
+                    },
+                    onFlushGatewayNow = {
+                        lifecycleScope.launch {
+                            val report = app?.flushPendingToGateway()
+                            gatewayStatusNote.value = when {
+                                report == null -> "Enable Local Gateway or set Remote Gateway URL first."
+                                report.attemptedCount == 0 -> "No queued SOS envelopes pending upload."
+                                else -> "Delivered ${report.deliveredCount}/${report.attemptedCount} queued SOS envelope(s)." +
+                                    (report.lastErrorSafeReason?.let { " ($it)" } ?: "")
+                            }
+                        }
+                    },
                 )
             }
         }

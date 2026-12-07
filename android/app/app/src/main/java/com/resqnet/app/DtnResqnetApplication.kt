@@ -11,6 +11,12 @@ import com.resqnet.app.dtn.db.DtnDatabaseProvider
 import com.resqnet.app.dtn.ingress.SecureDtnIngress
 import com.resqnet.app.dtn.queue.DtnQueueManager
 import com.resqnet.app.dtn.security.RoomReplayRecordStore
+import com.resqnet.app.gateway.GatewayIncidentRepository
+import com.resqnet.app.gateway.GatewayUploadBatchReport
+import com.resqnet.app.gateway.GatewayUploadCoordinator
+import com.resqnet.app.gateway.HttpGatewayClient
+import com.resqnet.app.gateway.LocalGatewayHttpServer
+import com.resqnet.app.gateway.LocalGatewayIngestionProcessor
 import com.resqnet.app.mesh.BleMeshNodeHost
 import com.resqnet.app.mesh.MeshTransportCoordinator
 import com.resqnet.app.mesh.permissions.MeshPermissionPolicy
@@ -24,10 +30,20 @@ import com.resqnet.app.mesh.wifidirect.WifiDirectNodeHost
 import com.resqnet.app.security.config.AuthoritySignedGatewayKeyImporter
 import com.resqnet.app.security.config.BleMeshEndpointConfig
 import com.resqnet.app.security.config.FileProvisionedRecipientKeyStore
+import com.resqnet.app.security.config.KeyProvisioningOrigin
+import com.resqnet.app.security.config.LocalDemoProvisioningResult
+import com.resqnet.app.security.config.LocalDemoTrustProvisioner
+import com.resqnet.app.security.config.SwitchableAuthorityTrustAnchorProvider
+import com.resqnet.app.security.config.TrustConfigurationMode
+import com.resqnet.app.security.config.TrustStatusSnapshot
 import com.resqnet.app.security.crypto.SecureRandomDekGenerator
 import com.resqnet.app.security.crypto.TinkAesGcmPayloadCipher
 import com.resqnet.app.security.crypto.TinkEd25519SignatureVerifier
 import com.resqnet.app.security.crypto.TinkHpkeDekCipher
+import com.resqnet.app.security.failure.CryptographicOperationFailure
+import com.resqnet.app.security.failure.SecurityFailureCode
+import com.resqnet.app.security.failure.SecurityOutcome
+import com.resqnet.app.security.key.DecryptionKeyHandle
 import com.resqnet.app.security.integration.CoordinatorGatewayDecryptionPort
 import com.resqnet.app.security.integration.CoordinatorMeshIncomingSecurityPort
 import com.resqnet.app.security.integration.DefaultGatewayIngestionSecurityService
@@ -38,11 +54,14 @@ import com.resqnet.app.security.integration.GatewayAttestationService
 import com.resqnet.app.security.integration.OutboundSosSecuritySealer
 import com.resqnet.app.security.integration.UnprovisionedEncryptionKeyProvider
 import com.resqnet.app.security.key.EncryptionKeyProvider
+import com.resqnet.app.security.key.KeyProtectionProvider
 import com.resqnet.app.security.key.SigningKeyHandle
 import com.resqnet.app.security.keystore.AndroidKeystoreKeyProtectionProvider
+import com.resqnet.app.security.keystore.FileSigningKeyRecordStore
 import com.resqnet.app.security.keystore.HybridEd25519SigningProvider
 import com.resqnet.app.security.keystore.KeystoreProtectedHpkeRecipientKeyManager
 import com.resqnet.app.security.replay.DefaultReplayDetector
+import com.resqnet.app.security.replay.InMemoryReplayRecordStore
 import com.resqnet.app.security.replay.ProposedDtnFreshnessPolicies
 import com.resqnet.app.security.trust.AuthoritySignedResponderCredentialValidator
 import com.resqnet.app.security.trust.DefaultSenderTrustEvaluator
@@ -57,8 +76,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.InetAddress
 
 /**
  * Open boundary class enabling test-driven simulation of component construction failures
@@ -74,7 +97,10 @@ open class DtnInitializer {
     }
 
     open fun createAuthorityTrustAnchorProvider(): OfflineAuthorityTrustAnchorProvider =
-        UnprovisionedAuthorityTrustAnchorProvider()
+        SwitchableAuthorityTrustAnchorProvider(
+            productionProvider = UnprovisionedAuthorityTrustAnchorProvider(),
+            isDebugBuild = BuildConfig.DEBUG,
+        )
 
     open fun createOfflineRevocationStore(context: Context): OfflineRevocationChecker {
         if (context is android.content.ContextWrapper && context.baseContext == null) {
@@ -145,6 +171,17 @@ open class DtnInitializer {
         )
     }
 
+    open fun createKeyProtectionProvider(context: Context): KeyProtectionProvider =
+        AndroidKeystoreKeyProtectionProvider(context.applicationContext ?: context)
+
+    open fun createSigningProvider(
+        context: Context,
+        keyProtectionProvider: KeyProtectionProvider = createKeyProtectionProvider(context),
+    ): HybridEd25519SigningProvider = HybridEd25519SigningProvider(
+        context = context.applicationContext ?: context,
+        keyProtectionProvider = keyProtectionProvider,
+    )
+
     open fun createEncryptionKeyProvider(): EncryptionKeyProvider = UnprovisionedEncryptionKeyProvider()
 
     open fun createEncryptionKeyProvider(context: Context): EncryptionKeyProvider =
@@ -158,8 +195,8 @@ open class DtnInitializer {
             return FailClosedSosSubmissionGateway()
         }
         val appContext = context.applicationContext ?: return FailClosedSosSubmissionGateway()
-        val keyProtectionProvider = AndroidKeystoreKeyProtectionProvider(appContext)
-        val signingProvider = HybridEd25519SigningProvider(appContext, keyProtectionProvider)
+        val keyProtectionProvider = createKeyProtectionProvider(appContext)
+        val signingProvider = createSigningProvider(appContext, keyProtectionProvider)
         val hpkeSessionProvider = KeystoreProtectedHpkeRecipientKeyManager(appContext, keyProtectionProvider)
         val sealer = OutboundSosSecuritySealer(
             signingKeyManager = signingProvider,
@@ -255,6 +292,37 @@ class DtnResqnetApplication : Application() {
     var gatewayKeyImporter: AuthoritySignedGatewayKeyImporter? = null
         private set
 
+    var localDemoTrustProvisioner: LocalDemoTrustProvisioner? = null
+        private set
+
+    var gatewayIncidentRepository: GatewayIncidentRepository? = null
+        private set
+
+    var localGatewayProcessor: LocalGatewayIngestionProcessor? = null
+        private set
+
+    var localGatewayHttpServer: LocalGatewayHttpServer? = null
+        private set
+
+    var gatewayUploadCoordinator: GatewayUploadCoordinator? = null
+        private set
+
+    @Volatile
+    private var configuredRemoteGatewayUrl: String? = null
+
+    private val _trustStatus = MutableStateFlow(
+        TrustStatusSnapshot(
+            mode = TrustConfigurationMode.PRODUCTION_FAIL_CLOSED,
+            isDebugBuild = BuildConfig.DEBUG,
+            isEncryptionProvisioned = false,
+            activeRecipientKeyId = null,
+            activeOrigin = null,
+            localGatewayDecryptionReady = false,
+            statusSummary = "Production fail-closed · Gateway encryption key not provisioned",
+        ),
+    )
+    val trustStatus: StateFlow<TrustStatusSnapshot> = _trustStatus.asStateFlow()
+
     @Volatile
     var isInitialized: Boolean = false
         private set
@@ -300,6 +368,27 @@ class DtnResqnetApplication : Application() {
                     recipientKeyStore = store,
                 )
             }
+            val demoProvisioner = if (
+                BuildConfig.DEBUG &&
+                recipientStore != null &&
+                importer != null &&
+                trustAnchorProvider is SwitchableAuthorityTrustAnchorProvider &&
+                applicationContext != null
+            ) {
+                val protection = dtnInitializer.createKeyProtectionProvider(applicationContext)
+                val demoSigner = dtnInitializer.createSigningProvider(applicationContext, protection)
+                LocalDemoTrustProvisioner(
+                    signingKeyManager = demoSigner,
+                    messageSigner = demoSigner,
+                    hpkeKeyManager = KeystoreProtectedHpkeRecipientKeyManager(applicationContext, protection),
+                    recipientKeyStore = recipientStore,
+                    trustAnchorProvider = trustAnchorProvider,
+                    gatewayKeyImporter = importer,
+                    isDebugBuild = BuildConfig.DEBUG,
+                )
+            } else {
+                null
+            }
             val rawOutboundGateway = dtnInitializer.createSosSubmissionGateway(this, queueManager)
             val coordinatorHost = dtnInitializer.createMeshTransportCoordinator(
                 context = this,
@@ -313,8 +402,40 @@ class DtnResqnetApplication : Application() {
                     val result = rawOutboundGateway.submit(draft)
                     if (result is SosSubmissionResult.QueuedOffline) {
                         coordinatorHost?.triggerOutboundSync(forceResetCooldown = true)
+                        if (configuredRemoteGatewayUrl != null || localGatewayHttpServer?.isRunning() == true) {
+                            applicationScope.launch {
+                                flushPendingToGateway()
+                            }
+                        }
                     }
                     return result
+                }
+            }
+
+            localGatewayHttpServer?.stop()
+            val gatewayRepo = GatewayIncidentRepository(
+                gatewayId = LocalDemoTrustProvisioner.DEMO_GATEWAY_ID,
+                coordinatorSnapshotProvider = { coordinatorHost?.statusSnapshot() },
+            )
+            val gwProcessor = LocalGatewayIngestionProcessor(
+                repository = gatewayRepo,
+                securityServiceProvider = { createGatewayIngestionSecurityService() },
+                decryptionKeyHandleProvider = { activeLocalDemoDecryptionKeyHandle() },
+            )
+            val gwHttpServer = LocalGatewayHttpServer(
+                processor = gwProcessor,
+                coroutineScope = applicationScope,
+            )
+            val gwUploadCoordinator = GatewayUploadCoordinator(
+                dtnTransportBridge = queueManager,
+                httpClient = HttpGatewayClient(gatewayId = LocalDemoTrustProvisioner.DEMO_GATEWAY_ID),
+                localProcessor = gwProcessor,
+            )
+            ingressBridge.onEnvelopeEnqueuedListener = {
+                if (configuredRemoteGatewayUrl != null || gwHttpServer.isRunning()) {
+                    applicationScope.launch {
+                        flushPendingToGateway()
+                    }
                 }
             }
 
@@ -326,11 +447,17 @@ class DtnResqnetApplication : Application() {
             verificationCoordinator = coordinator
             provisionedRecipientKeyStore = recipientStore
             gatewayKeyImporter = importer
+            localDemoTrustProvisioner = demoProvisioner
+            gatewayIncidentRepository = gatewayRepo
+            localGatewayProcessor = gwProcessor
+            localGatewayHttpServer = gwHttpServer
+            gatewayUploadCoordinator = gwUploadCoordinator
             secureDtnIngress = ingress
             meshToDtnIngressBridge = ingressBridge
             meshTransportCoordinator = coordinatorHost
             sosSubmissionGateway = outboundGateway
             isInitialized = true
+            _trustStatus.value = demoProvisioner?.currentTrustStatus() ?: _trustStatus.value
 
             // 6. Execute startup recovery asynchronously on application scope (non-blocking main thread)
             startupRecoveryJob = applicationScope.launch {
@@ -356,6 +483,12 @@ class DtnResqnetApplication : Application() {
             verificationCoordinator = null
             provisionedRecipientKeyStore = null
             gatewayKeyImporter = null
+            localDemoTrustProvisioner = null
+            gatewayIncidentRepository = null
+            localGatewayProcessor = null
+            localGatewayHttpServer?.stop()
+            localGatewayHttpServer = null
+            gatewayUploadCoordinator = null
             secureDtnIngress = null
             meshToDtnIngressBridge = null
             meshTransportCoordinator = null
@@ -421,6 +554,93 @@ class DtnResqnetApplication : Application() {
         )
     }
 
+    override fun onTerminate() {
+        localGatewayHttpServer?.stop()
+        meshTransportCoordinator?.stop()
+        super.onTerminate()
+    }
+
+    fun startLocalGatewayServer(
+        bindAddress: InetAddress = InetAddress.getLoopbackAddress(),
+        port: Int = LocalGatewayHttpServer.DEFAULT_GATEWAY_PORT,
+    ): Int? {
+        val server = localGatewayHttpServer ?: return null
+        return try {
+            val boundPort = server.start(bindAddress = bindAddress, port = port)
+            applicationScope.launch {
+                flushPendingToGateway()
+            }
+            boundPort
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to start local HTTP gateway server: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    fun stopLocalGatewayServer() {
+        localGatewayHttpServer?.stop()
+    }
+
+    fun setConfiguredRemoteGatewayUrl(url: String?) {
+        val trimmed = url?.trim()?.takeIf { it.isNotEmpty() }
+        configuredRemoteGatewayUrl = trimmed
+        if (trimmed != null) {
+            applicationScope.launch {
+                flushPendingToGateway()
+            }
+        }
+    }
+
+    fun getConfiguredRemoteGatewayUrl(): String? = configuredRemoteGatewayUrl
+
+    suspend fun flushPendingToGateway(
+        maxBatchCount: Int = GatewayUploadCoordinator.DEFAULT_MAX_BATCH_COUNT,
+    ): GatewayUploadBatchReport? {
+        val coordinator = gatewayUploadCoordinator ?: return null
+        val remoteUrl = configuredRemoteGatewayUrl
+        if (!remoteUrl.isNullOrBlank()) {
+            return coordinator.flushPendingToHttpGateway(baseUrl = remoteUrl, maxBatchCount = maxBatchCount)
+        }
+        if (localGatewayHttpServer?.isRunning() == true) {
+            return coordinator.flushPendingToLocalGateway(maxBatchCount = maxBatchCount)
+        }
+        return null
+    }
+
+    /**
+     * Explicit opt-in (`BuildConfig.DEBUG`-only) activation of locally generated & Keystore-wrapped
+     * Demo Authority + Gateway X25519 HPKE keys via real `RESQNET-GWKEY-V1` signature validation.
+     */
+    suspend fun enableLocalDemoTrustMode(): SecurityOutcome<LocalDemoProvisioningResult> {
+        val provisioner = localDemoTrustProvisioner
+            ?: return SecurityOutcome.Failure(
+                CryptographicOperationFailure(
+                    code = SecurityFailureCode.UNSUPPORTED_OPERATION,
+                    safeMessage = "Local demo provisioning is only available in initialized debug builds",
+                ),
+            )
+        val outcome = provisioner.provisionDemoTrust()
+        _trustStatus.value = provisioner.currentTrustStatus()
+        return outcome
+    }
+
+    /**
+     * Removes debug-only local demo keys and returns trust state to fail-closed production mode.
+     */
+    suspend fun clearLocalDemoTrustMode(): SecurityOutcome<Unit> {
+        val provisioner = localDemoTrustProvisioner ?: return SecurityOutcome.Success(Unit)
+        val outcome = provisioner.clearDemoTrust()
+        _trustStatus.value = provisioner.currentTrustStatus()
+        return outcome
+    }
+
+    fun activeLocalDemoDecryptionKeyHandle(): DecryptionKeyHandle? =
+        if (BuildConfig.DEBUG && _trustStatus.value.mode == TrustConfigurationMode.LOCAL_DEMO_GENERATED) {
+            LocalDemoTrustProvisioner.DEMO_GATEWAY_HPKE_HANDLE
+        } else {
+            null
+        }
+
     /**
      * Creates a fail-closed [DefaultGatewayIngestionSecurityService] backed by the application's
      * live [verificationCoordinator] and Keystore-backed HPKE/Ed25519 providers.
@@ -429,20 +649,54 @@ class DtnResqnetApplication : Application() {
         gatewayId: String? = null,
         gatewaySigningKeyHandle: SigningKeyHandle? = null,
     ): DefaultGatewayIngestionSecurityService? {
-        val coordinator = verificationCoordinator ?: return null
         val appContext = applicationContext ?: return null
-        val keyProtectionProvider = AndroidKeystoreKeyProtectionProvider(appContext)
+        val trustAnchor = authorityTrustAnchorProvider ?: return null
+        val revocationChecker = offlineRevocationStore ?: return null
+        // Gateway replay detection uses its own independent store so packets relayed/queued in
+        // this device's DTN database (`database.dedupDao()`) can still be decrypted at the Gateway
+        // without conflicting with DTN mesh relay deduplication, while preserving identical
+        // signature, trust, revocation, and gateway-side replay enforcement.
+        val signatureVerifier = TinkEd25519SignatureVerifier()
+        val gatewayCoordinator = SecurityVerificationCoordinator(
+            signatureVerifier = signatureVerifier,
+            senderTrustEvaluator = DefaultSenderTrustEvaluator(
+                credentialValidator = AuthoritySignedResponderCredentialValidator(
+                    trustAnchorProvider = trustAnchor,
+                    signatureVerifier = signatureVerifier,
+                ),
+                revocationChecker = revocationChecker,
+            ),
+            replayDetector = DefaultReplayDetector(
+                replayStore = InMemoryReplayRecordStore(),
+                freshnessPolicy = ProposedDtnFreshnessPolicies.RECOMMENDED_DTN_FRESHNESS_POLICY,
+            ),
+        )
+        val keyProtectionProvider = dtnInitializer.createKeyProtectionProvider(appContext)
         val hpkeSessionProvider = KeystoreProtectedHpkeRecipientKeyManager(appContext, keyProtectionProvider)
         val decryptionPort = CoordinatorGatewayDecryptionPort(
-            coordinator = coordinator,
+            coordinator = gatewayCoordinator,
             hpkeDekCipher = TinkHpkeDekCipher(hpkeSessionProvider),
             payloadCipher = TinkAesGcmPayloadCipher(),
         )
-        val attestationService = if (gatewayId != null && gatewaySigningKeyHandle != null) {
-            val signingProvider = HybridEd25519SigningProvider(appContext, keyProtectionProvider)
+        val effectiveGatewayId = gatewayId ?: if (
+            BuildConfig.DEBUG && _trustStatus.value.mode == TrustConfigurationMode.LOCAL_DEMO_GENERATED
+        ) {
+            LocalDemoTrustProvisioner.DEMO_GATEWAY_ID
+        } else {
+            null
+        }
+        val effectiveSigningHandle = gatewaySigningKeyHandle ?: if (
+            BuildConfig.DEBUG && _trustStatus.value.mode == TrustConfigurationMode.LOCAL_DEMO_GENERATED
+        ) {
+            LocalDemoTrustProvisioner.DEMO_GATEWAY_ATTESTATION_HANDLE
+        } else {
+            null
+        }
+        val attestationService = if (effectiveGatewayId != null && effectiveSigningHandle != null) {
+            val signingProvider = dtnInitializer.createSigningProvider(appContext, keyProtectionProvider)
             GatewayAttestationService(
-                gatewayId = gatewayId,
-                gatewaySigningKeyHandle = gatewaySigningKeyHandle,
+                gatewayId = effectiveGatewayId,
+                gatewaySigningKeyHandle = effectiveSigningHandle,
                 signingKeyManager = signingProvider,
                 messageSigner = signingProvider,
             )

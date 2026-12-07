@@ -1,8 +1,13 @@
 package com.resqnet.app.mesh.wifidirect
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import com.resqnet.app.dtn.queue.DtnTransportBridge
 import com.resqnet.app.mesh.config.MeshProtocolConfig
 import com.resqnet.app.mesh.config.WifiDirectEndpointConfig
@@ -35,6 +40,8 @@ class WifiDirectNodeHost internal constructor(
     private val autoConnectAndSync: Boolean = socketSender != null,
     private val peerCooldownMillis: Long = DEFAULT_PEER_COOLDOWN_MILLIS,
     private val elapsedRealtimeMillis: () -> Long = { SystemClock.elapsedRealtime() },
+    private val appContext: Context? = null,
+    private val monitorP2pState: Boolean = false,
 ) {
     constructor(
         context: Context,
@@ -70,6 +77,8 @@ class WifiDirectNodeHost internal constructor(
         },
         coroutineScope = coroutineScope,
         autoConnectAndSync = autoConnectAndSync,
+        appContext = context.applicationContext,
+        monitorP2pState = true,
     )
 
     interface Listener {
@@ -112,6 +121,11 @@ class WifiDirectNodeHost internal constructor(
         val port: Int,
     )
 
+    private data class DesiredParams(
+        val listener: Listener,
+        val sdkInt: Int,
+    )
+
     private val lifecycleLock = Any()
     private val peerLock = Any()
     private val syncMutex = Mutex()
@@ -122,6 +136,10 @@ class WifiDirectNodeHost internal constructor(
     private var activeListener: Listener? = null
     private var activeSdkInt: Int = Build.VERSION.SDK_INT
     private var remoteClientEndpoint: RemoteTcpEndpoint? = null
+    private var desiredParams: DesiredParams? = null
+    private var p2pSuspendedForOffState: Boolean = false
+    private var p2pStateReceiver: BroadcastReceiver? = null
+    private var lastAttemptedPeerId: String? = null
 
     fun isRunning(): Boolean = synchronized(lifecycleLock) {
         activeListener != null &&
@@ -133,13 +151,31 @@ class WifiDirectNodeHost internal constructor(
         listener: Listener,
         sdkInt: Int = Build.VERSION.SDK_INT,
     ): StartReport = synchronized(lifecycleLock) {
+        if (isRunning()) {
+            return@synchronized StartReport(
+                receiverResult = WifiDirectSocketReceiver.StartResult.AlreadyRunning,
+                connectionMonitorResult = WifiDirectConnectionManager.StartResult.AlreadyRunning,
+                discoveryResult = WifiDirectDiscoveryManager.StartResult.AlreadyDiscovering,
+            )
+        }
+        startInternalLocked(listener = listener, sdkInt = sdkInt, registerMonitor = true)
+    }
+
+    private fun startInternalLocked(
+        listener: Listener,
+        sdkInt: Int,
+        registerMonitor: Boolean,
+    ): StartReport {
         val token = ++sessionToken
         activeSdkInt = sdkInt
 
         val adapterStatus = adapterManager.getStatus(sdkInt)
         when (adapterStatus.state) {
             WifiDirectAdapterManager.State.UNSUPPORTED -> {
-                return@synchronized StartReport(
+                desiredParams = null
+                p2pSuspendedForOffState = false
+                unregisterP2pStateMonitorLocked()
+                return StartReport(
                     receiverResult = null,
                     connectionMonitorResult = WifiDirectConnectionManager.StartResult.Unsupported,
                     discoveryResult = WifiDirectDiscoveryManager.StartResult.Unsupported,
@@ -147,7 +183,10 @@ class WifiDirectNodeHost internal constructor(
             }
 
             WifiDirectAdapterManager.State.PERMISSION_REQUIRED -> {
-                return@synchronized StartReport(
+                desiredParams = null
+                p2pSuspendedForOffState = false
+                unregisterP2pStateMonitorLocked()
+                return StartReport(
                     receiverResult = null,
                     connectionMonitorResult = WifiDirectConnectionManager.StartResult.PermissionRequired(
                         adapterStatus.missingPermissions,
@@ -159,7 +198,12 @@ class WifiDirectNodeHost internal constructor(
             }
 
             WifiDirectAdapterManager.State.WIFI_DISABLED -> {
-                return@synchronized StartReport(
+                if (registerMonitor) {
+                    desiredParams = DesiredParams(listener = listener, sdkInt = sdkInt)
+                    p2pSuspendedForOffState = true
+                    ensureP2pStateMonitorRegisteredLocked()
+                }
+                return StartReport(
                     receiverResult = null,
                     connectionMonitorResult = WifiDirectConnectionManager.StartResult.WifiDisabled,
                     discoveryResult = WifiDirectDiscoveryManager.StartResult.WifiDisabled,
@@ -205,7 +249,12 @@ class WifiDirectNodeHost internal constructor(
             is WifiDirectSocketReceiver.StartResult.Started -> receiverResult.boundPort
             WifiDirectSocketReceiver.StartResult.AlreadyRunning -> socketReceiver.boundPort() ?: config.listenPort
             is WifiDirectSocketReceiver.StartResult.Failed -> {
-                return@synchronized StartReport(receiverResult, null, null)
+                if (registerMonitor) {
+                    desiredParams = null
+                    p2pSuspendedForOffState = false
+                    unregisterP2pStateMonitorLocked()
+                }
+                return StartReport(receiverResult, null, null)
             }
         }
 
@@ -213,6 +262,15 @@ class WifiDirectNodeHost internal constructor(
             listener = object : WifiDirectConnectionManager.Listener {
                 override fun onConnected(connectionInfo: WifiDirectConnectionInfo) {
                     if (!isCurrentSession(token)) return
+                    synchronized(peerLock) {
+                        lastAttemptedPeerId?.let { connectedId ->
+                            peersById[connectedId]?.let { tracked ->
+                                tracked.consecutiveFailures = 0
+                                tracked.nextAllowedAttemptMillis = 0L
+                            }
+                        }
+                        lastAttemptedPeerId = null
+                    }
                     listener.onConnected(connectionInfo)
                     if (autoConnectAndSync && socketSender != null &&
                         connectionInfo.role == WifiDirectConnectionRole.CLIENT
@@ -232,13 +290,35 @@ class WifiDirectNodeHost internal constructor(
 
                 override fun onConnectionFailed(reasonCode: Int) {
                     if (!isCurrentSession(token)) return
+                    val now = elapsedRealtimeMillis()
+                    synchronized(peerLock) {
+                        val failedId = lastAttemptedPeerId
+                        lastAttemptedPeerId = null
+                        if (failedId != null) {
+                            peersById[failedId]?.let { tracked ->
+                                tracked.consecutiveFailures++
+                                val shift = min(tracked.consecutiveFailures - 1, 4)
+                                tracked.nextAllowedAttemptMillis =
+                                    now + min(MAX_BACKOFF_MILLIS, peerCooldownMillis * (1L shl shift))
+                            }
+                        }
+                    }
                     listener.onConnectionFailed(reasonCode)
+                    if (autoConnectAndSync &&
+                        socketSender != null &&
+                        connectionManager.connectionState() == WifiDirectConnectionManager.ConnectionState.DISCONNECTED
+                    ) {
+                        maybeConnectBestPeer(sdkInt)
+                    }
                 }
 
                 override fun onDisconnected() {
                     if (!isCurrentSession(token)) return
                     synchronized(lifecycleLock) {
                         remoteClientEndpoint = null
+                    }
+                    synchronized(peerLock) {
+                        lastAttemptedPeerId = null
                     }
                     socketSender?.cancelActiveTransfers()
                     listener.onDisconnected()
@@ -250,7 +330,12 @@ class WifiDirectNodeHost internal constructor(
             connectionMonitorResult !is WifiDirectConnectionManager.StartResult.AlreadyRunning
         ) {
             socketReceiver.stop()
-            return@synchronized StartReport(receiverResult, connectionMonitorResult, null)
+            if (registerMonitor) {
+                desiredParams = null
+                p2pSuspendedForOffState = false
+                unregisterP2pStateMonitorLocked()
+            }
+            return StartReport(receiverResult, connectionMonitorResult, null)
         }
 
         val discoveryResult = discoveryManager.start(
@@ -269,6 +354,9 @@ class WifiDirectNodeHost internal constructor(
                         } else {
                             sessionToken++
                             activeListener = null
+                            desiredParams = null
+                            p2pSuspendedForOffState = false
+                            unregisterP2pStateMonitorLocked()
                             stopComponentsLocked()
                             true
                         }
@@ -293,13 +381,10 @@ class WifiDirectNodeHost internal constructor(
                 override fun onP2pStateChanged(enabled: Boolean) {
                     if (!isCurrentSession(token)) return
                     if (!enabled) {
-                        synchronized(lifecycleLock) {
-                            remoteClientEndpoint = null
-                        }
-                        socketSender?.cancelActiveTransfers()
-                        connectionManager.disconnect()
+                        handleP2pStateChanged(false)
+                    } else {
+                        listener.onP2pStateChanged(true)
                     }
-                    listener.onP2pStateChanged(enabled)
                 }
             },
             sdkInt = sdkInt,
@@ -309,11 +394,21 @@ class WifiDirectNodeHost internal constructor(
         ) {
             connectionManager.stop()
             socketReceiver.stop()
-            return@synchronized StartReport(receiverResult, connectionMonitorResult, discoveryResult)
+            if (registerMonitor) {
+                desiredParams = null
+                p2pSuspendedForOffState = false
+                unregisterP2pStateMonitorLocked()
+            }
+            return StartReport(receiverResult, connectionMonitorResult, discoveryResult)
         }
 
         activeListener = listener
-        StartReport(receiverResult, connectionMonitorResult, discoveryResult)
+        desiredParams = DesiredParams(listener = listener, sdkInt = sdkInt)
+        p2pSuspendedForOffState = false
+        if (registerMonitor) {
+            ensureP2pStateMonitorRegisteredLocked()
+        }
+        return StartReport(receiverResult, connectionMonitorResult, discoveryResult)
     }
 
     suspend fun flushQueuedToEndpoint(
@@ -381,10 +476,94 @@ class WifiDirectNodeHost internal constructor(
             sessionToken++
             activeListener = null
             remoteClientEndpoint = null
+            desiredParams = null
+            p2pSuspendedForOffState = false
+            unregisterP2pStateMonitorLocked()
             stopComponentsLocked()
             synchronized(peerLock) {
+                lastAttemptedPeerId = null
                 peersById.clear()
             }
+        }
+    }
+
+    internal fun handleP2pStateChanged(enabled: Boolean) {
+        if (!enabled) {
+            val listenerToNotify = synchronized(lifecycleLock) {
+                val hadDesired = desiredParams != null
+                val active = activeListener
+                if (p2pSuspendedForOffState && active == null) {
+                    return@synchronized null
+                }
+                sessionToken++
+                activeListener = null
+                remoteClientEndpoint = null
+                if (hadDesired) {
+                    p2pSuspendedForOffState = true
+                }
+                stopComponentsLocked()
+                synchronized(peerLock) {
+                    lastAttemptedPeerId = null
+                    peersById.clear()
+                }
+                active ?: desiredParams?.listener
+            }
+            listenerToNotify?.onP2pStateChanged(false)
+            return
+        }
+
+        val restartedListener = synchronized(lifecycleLock) {
+            val params = desiredParams ?: return@synchronized null
+            if (!p2pSuspendedForOffState && isRunning()) {
+                return@synchronized null
+            }
+            if (isRunning()) {
+                p2pSuspendedForOffState = false
+                return@synchronized null
+            }
+            val report = startInternalLocked(
+                listener = params.listener,
+                sdkInt = params.sdkInt,
+                registerMonitor = false,
+            )
+            if (report.allAccepted) params.listener else null
+        }
+        restartedListener?.onP2pStateChanged(true)
+    }
+
+    private fun ensureP2pStateMonitorRegisteredLocked() {
+        val ctx = appContext ?: return
+        if (!monitorP2pState || p2pStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION) return
+                val state = intent.getIntExtra(
+                    WifiP2pManager.EXTRA_WIFI_STATE,
+                    WifiP2pManager.WIFI_P2P_STATE_DISABLED,
+                )
+                handleP2pStateChanged(state == WifiP2pManager.WIFI_P2P_STATE_ENABLED)
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                ctx,
+                receiver,
+                IntentFilter(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            p2pStateReceiver = receiver
+        } catch (_: IllegalArgumentException) {
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun unregisterP2pStateMonitorLocked() {
+        val ctx = appContext ?: return
+        val receiver = p2pStateReceiver ?: return
+        p2pStateReceiver = null
+        try {
+            ctx.unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
         }
     }
 
@@ -441,10 +620,14 @@ class WifiDirectNodeHost internal constructor(
             val tracked = peersById[candidate.peer.peerId] ?: return@synchronized
             when (res) {
                 WifiDirectConnectionManager.ConnectResult.Connecting -> {
+                    lastAttemptedPeerId = candidate.peer.peerId
                     tracked.nextAllowedAttemptMillis = now + peerCooldownMillis
                 }
                 WifiDirectConnectionManager.ConnectResult.AlreadyConnectedOrConnecting -> Unit
                 else -> {
+                    if (lastAttemptedPeerId == candidate.peer.peerId) {
+                        lastAttemptedPeerId = null
+                    }
                     tracked.consecutiveFailures++
                     val shift = min(tracked.consecutiveFailures - 1, 4)
                     tracked.nextAllowedAttemptMillis = now + min(MAX_BACKOFF_MILLIS, peerCooldownMillis * (1L shl shift))

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -309,23 +310,47 @@ class WifiDirectSocketSender(
                     )
                 }
 
-                val socket = socketFactory()
-                synchronized(activeLock) {
-                    activeSocket = socket
+                var connectedSocket: Socket? = null
+                var lastConnectFailure: IOException? = null
+                for (attempt in 1..MAX_CONNECT_ATTEMPTS) {
+                    val candidateSocket = socketFactory()
+                    synchronized(activeLock) {
+                        activeSocket = candidateSocket
+                    }
+                    try {
+                        candidateSocket.connect(
+                            InetSocketAddress(host, port),
+                            config.connectTimeoutMillis.toInt().coerceAtLeast(500),
+                        )
+                        candidateSocket.soTimeout = config.transferTimeoutMillis.toInt().coerceAtLeast(1_000)
+                        connectedSocket = candidateSocket
+                        break
+                    } catch (cancelled: CancellationException) {
+                        try {
+                            candidateSocket.close()
+                        } catch (_: IOException) {
+                        }
+                        synchronized(activeLock) {
+                            if (activeSocket === candidateSocket) activeSocket = null
+                        }
+                        throw cancelled
+                    } catch (io: IOException) {
+                        lastConnectFailure = io
+                        try {
+                            candidateSocket.close()
+                        } catch (_: IOException) {
+                        }
+                        synchronized(activeLock) {
+                            if (activeSocket === candidateSocket) activeSocket = null
+                        }
+                        if (attempt < MAX_CONNECT_ATTEMPTS) {
+                            delay(CONNECT_RETRY_DELAY_MILLIS)
+                        }
+                    }
                 }
-                try {
-                    socket.connect(
-                        InetSocketAddress(host, port),
-                        config.connectTimeoutMillis.toInt().coerceAtLeast(500),
-                    )
-                    socket.soTimeout = config.transferTimeoutMillis.toInt().coerceAtLeast(1_000)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (io: IOException) {
-                    return@withContext WifiDirectTransferResult.ConnectionFailed(
-                        safeReason = "Failed to open Wi-Fi Direct TCP socket: ${io.javaClass.simpleName}",
-                    )
-                }
+                val socket = connectedSocket ?: return@withContext WifiDirectTransferResult.ConnectionFailed(
+                    safeReason = "Failed to open Wi-Fi Direct TCP socket: ${lastConnectFailure?.javaClass?.simpleName ?: "IOException"}",
+                )
 
                 var attempted = 0
                 var succeeded = 0
@@ -470,5 +495,7 @@ class WifiDirectSocketSender(
 
     companion object {
         const val DEFAULT_MAX_BATCH_COUNT: Int = 20
+        private const val MAX_CONNECT_ATTEMPTS: Int = 2
+        private const val CONNECT_RETRY_DELAY_MILLIS: Long = 200L
     }
 }

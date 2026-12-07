@@ -64,6 +64,7 @@ class MeshTransportCoordinator(
         val wifiDirectConnectionState: WifiDirectConnectionManager.ConnectionState,
         val enabledTransports: EnabledTransports = EnabledTransports(),
         val sessionActive: Boolean = false,
+        val bleStarting: Boolean = false,
     )
 
     interface Listener {
@@ -235,11 +236,25 @@ class MeshTransportCoordinator(
                 scannerResult = null,
             )
         }
-        if (keepRunningIfAlreadyRunning && bleHost.isRunning()) {
+        if (keepRunningIfAlreadyRunning && (bleHost.isRunning() || bleHost.isStarting())) {
+            val isStarting = bleHost.isStarting()
             return BleMeshNodeHost.StartReport(
-                gattResult = BleGattIncomingReceiver.StartResult.AlreadyRunning,
-                advertiserResult = BleAdvertiser.StartResult.AlreadyAdvertising,
-                scannerResult = BleScanner.StartResult.AlreadyScanning,
+                gattResult = if (bleHost.isRunning()) {
+                    BleGattIncomingReceiver.StartResult.AlreadyRunning
+                } else {
+                    BleGattIncomingReceiver.StartResult.Starting
+                },
+                advertiserResult = when {
+                    bleHost.advertiser.isAdvertising() -> BleAdvertiser.StartResult.AlreadyAdvertising
+                    bleHost.advertiser.isStarting() -> BleAdvertiser.StartResult.Starting
+                    else -> null
+                },
+                scannerResult = if (bleHost.scanner.isScanning()) {
+                    BleScanner.StartResult.AlreadyScanning
+                } else {
+                    null
+                },
+                awaitingGattServiceRegistration = isStarting,
             )
         }
         return bleHost.start(
@@ -303,7 +318,7 @@ class MeshTransportCoordinator(
     }
 
     private fun suspendBleIfRunning(missingPermissions: List<String>) {
-        val wasRunning = bleHost.isRunning()
+        val wasRunning = bleHost.isRunning() || bleHost.isStarting()
         bleHost.stop()
         if (wasRunning) {
             safeLogger("event=BLE_SUSPENDED missing=${missingPermissions.joinToString(",")}")
@@ -449,6 +464,7 @@ class MeshTransportCoordinator(
         wifiDirectConnectionState = wifiDirectHost.connectionManager.connectionState(),
         enabledTransports = currentEnabledTransports(),
         sessionActive = isSessionActive(),
+        bleStarting = bleHost.isStarting(),
     )
 
     fun stop() {

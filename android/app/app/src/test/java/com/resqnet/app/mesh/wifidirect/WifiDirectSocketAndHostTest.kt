@@ -542,6 +542,217 @@ class WifiDirectSocketAndHostTest {
         }
     }
 
+    @Test
+    fun wifiDirectNodeHostP2pDisableSuspendsCleanlyAndReenableRestartsHost() = runBlocking {
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_WIFI_DIRECT, true)
+        shadowOf(context as Application).grantPermissions(Manifest.permission.NEARBY_WIFI_DEVICES)
+        val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        wifiManager.setWifiEnabled(true)
+
+        val wfdConfig = WifiDirectEndpointConfig(listenPort = 0, maxFrameBytes = 512)
+        val discovery = FakeWfdDiscoveryController()
+        val conn = FakeWfdConnectionController()
+        val host = WifiDirectNodeHost(
+            config = wfdConfig,
+            adapterManager = WifiDirectAdapterManager(context),
+            socketReceiver = WifiDirectSocketReceiver(
+                ingressBridge = createBridge(receiverDb),
+                coroutineScope = scope,
+                config = wfdConfig,
+                bindAddress = InetAddress.getLoopbackAddress(),
+            ),
+            discoveryManager = WifiDirectDiscoveryManager(
+                serviceInstanceName = "resqnet",
+                serviceType = "_resqnet._tcp",
+                adapterManager = WifiDirectAdapterManager(context),
+                discoveryController = discovery,
+            ),
+            connectionManager = WifiDirectConnectionManager(
+                adapterManager = WifiDirectAdapterManager(context),
+                controller = conn,
+            ),
+            coroutineScope = scope,
+        )
+
+        val p2pEvents = Collections.synchronizedList(mutableListOf<Boolean>())
+        val listener = object : WifiDirectNodeHost.Listener {
+            override fun onReceiverStarted(boundPort: Int) = Unit
+            override fun onReceiverFailed(cause: Exception) = Unit
+            override fun onDiscoveryStarted() = Unit
+            override fun onDiscoveryFailed(reasonCode: Int) = Unit
+            override fun onPeerUpdated(peer: WifiDirectPeer) = Unit
+            override fun onConnected(connectionInfo: WifiDirectConnectionInfo) = Unit
+            override fun onConnectionFailed(reasonCode: Int) = Unit
+            override fun onDisconnected() = Unit
+            override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+            override fun onP2pStateChanged(enabled: Boolean) {
+                p2pEvents += enabled
+            }
+        }
+
+        val initialReport = host.start(listener, sdkInt = 35)
+        assertTrue(initialReport.allAccepted)
+        discovery.callback!!.onStarted()
+        assertTrue(host.isRunning())
+
+        // Duplicate start while already running returns Already* idempotently
+        val duplicateReport = host.start(listener, sdkInt = 35)
+        assertTrue(duplicateReport.allAccepted)
+        assertEquals(WifiDirectSocketReceiver.StartResult.AlreadyRunning, duplicateReport.receiverResult)
+        assertEquals(1, discovery.startCount)
+
+        try {
+            discovery.callback!!.onP2pStateChanged(false)
+            assertFalse(host.isRunning())
+            assertEquals(1, discovery.stopCount)
+            assertEquals(listOf(false), p2pEvents)
+
+            // Re-enable restores receiver, connection monitor, and discovery cleanly
+            host.handleP2pStateChanged(true)
+            discovery.callback!!.onStarted()
+            assertTrue(host.isRunning())
+            assertEquals(2, discovery.startCount)
+            assertEquals(listOf(false, true), p2pEvents)
+        } finally {
+            host.stop()
+        }
+    }
+
+    @Test
+    fun wifiDirectNodeHostAppliesBackoffOnConnectionFailureAndFailsOverToAlternatePeer() = runBlocking {
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_WIFI_DIRECT, true)
+        shadowOf(context as Application).grantPermissions(Manifest.permission.NEARBY_WIFI_DEVICES)
+        val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        wifiManager.setWifiEnabled(true)
+
+        val now = System.currentTimeMillis()
+        val senderQueue = DtnQueueManager(senderDb, currentTimeMillis = { now })
+        senderQueue.enqueueOutboundEnvelope(createSignedWireDtnEnvelope("wfd-failover-1", now, DtnPriority.URGENT))
+
+        val wfdConfig = WifiDirectEndpointConfig(listenPort = 0, maxFrameBytes = 512)
+        val discovery = FakeWfdDiscoveryController()
+        val conn = FakeWfdConnectionController()
+        var clockMillis = 1_000L
+        val host = WifiDirectNodeHost(
+            config = wfdConfig,
+            adapterManager = WifiDirectAdapterManager(context),
+            socketReceiver = WifiDirectSocketReceiver(
+                ingressBridge = createBridge(receiverDb),
+                coroutineScope = scope,
+                config = wfdConfig,
+                bindAddress = InetAddress.getLoopbackAddress(),
+            ),
+            discoveryManager = WifiDirectDiscoveryManager(
+                serviceInstanceName = "resqnet",
+                serviceType = "_resqnet._tcp",
+                adapterManager = WifiDirectAdapterManager(context),
+                discoveryController = discovery,
+            ),
+            connectionManager = WifiDirectConnectionManager(
+                adapterManager = WifiDirectAdapterManager(context),
+                controller = conn,
+            ),
+            socketSender = WifiDirectSocketSender(senderQueue, wfdConfig),
+            coroutineScope = scope,
+            peerCooldownMillis = 10_000L,
+            elapsedRealtimeMillis = { clockMillis },
+        )
+
+        val failures = mutableListOf<Int>()
+        host.start(
+            object : WifiDirectNodeHost.Listener {
+                override fun onReceiverStarted(boundPort: Int) = Unit
+                override fun onReceiverFailed(cause: Exception) = Unit
+                override fun onDiscoveryStarted() = Unit
+                override fun onDiscoveryFailed(reasonCode: Int) = Unit
+                override fun onPeerUpdated(peer: WifiDirectPeer) = Unit
+                override fun onConnected(connectionInfo: WifiDirectConnectionInfo) = Unit
+                override fun onConnectionFailed(reasonCode: Int) {
+                    failures += reasonCode
+                }
+                override fun onDisconnected() = Unit
+                override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+            },
+            sdkInt = 35,
+        )
+        discovery.callback!!.onStarted()
+
+        try {
+            // Primary peer discovered first -> initiates connection (state moves to CONNECTING)
+            discovery.callback!!.onServicePeerFound("aa:bb:cc:dd:ee:01", 8988, 200L)
+            assertEquals(listOf("aa:bb:cc:dd:ee:01"), conn.connectTargets)
+
+            // Backup peer discovered while CONNECTING -> tracked in peersById without consuming cooldown
+            discovery.callback!!.onServicePeerFound("aa:bb:cc:dd:ee:02", 8988, 100L)
+            assertEquals(listOf("aa:bb:cc:dd:ee:01"), conn.connectTargets)
+
+            // Async failure on primary should back it off and fail over to backup peer
+            conn.callback!!.onConnectRequestFailed(0)
+            assertEquals(listOf(0), failures)
+            assertEquals(listOf("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"), conn.connectTargets)
+        } finally {
+            host.stop()
+        }
+    }
+
+    @Test
+    fun wifiDirectSocketSenderRetriesTransientTcpConnectFailureAndDeliversEnvelope() = runBlocking {
+        val now = System.currentTimeMillis()
+        val senderQueue = DtnQueueManager(senderDb, currentTimeMillis = { now })
+        senderQueue.enqueueOutboundEnvelope(createSignedWireDtnEnvelope("wfd-retry-1", now, DtnPriority.CRITICAL))
+
+        val receiver = WifiDirectSocketReceiver(
+            ingressBridge = createBridge(receiverDb),
+            coroutineScope = scope,
+            config = WifiDirectEndpointConfig(listenPort = 0, maxFrameBytes = 512),
+            bindAddress = InetAddress.getLoopbackAddress(),
+        )
+        val started = receiver.start(
+            object : WifiDirectSocketReceiver.Listener {
+                override fun onReceiverStarted(boundPort: Int) = Unit
+                override fun onReceiverFailed(cause: Exception) = Unit
+                override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+            },
+        ) as WifiDirectSocketReceiver.StartResult.Started
+
+        var connectCalls = 0
+        val sender = WifiDirectSocketSender(
+            dtnTransportBridge = senderQueue,
+            config = WifiDirectEndpointConfig(listenPort = started.boundPort, maxFrameBytes = 512),
+            socketFactory = {
+                object : Socket() {
+                    override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                        connectCalls++
+                        if (connectCalls == 1) {
+                            throw java.io.IOException("Simulated transient connect lag")
+                        }
+                        super.connect(endpoint, timeout)
+                    }
+                }
+            },
+        )
+
+        try {
+            val result = sender.flushPendingToEndpoint(
+                host = InetAddress.getLoopbackAddress(),
+                port = started.boundPort,
+            )
+            assertTrue(result is WifiDirectTransferResult.Completed)
+            val completed = result as WifiDirectTransferResult.Completed
+            assertEquals(1, completed.succeededCount)
+            assertEquals(2, connectCalls)
+            assertNotNull(receiverDb.envelopeDao().getEnvelopeById("wfd-retry-1"))
+            assertEquals(
+                DtnDeliveryState.FORWARDED_TO_PEER.name,
+                senderDb.envelopeDao().getEnvelopeById("wfd-retry-1")?.deliveryState,
+            )
+        } finally {
+            receiver.stop()
+        }
+    }
+
     private fun createBridge(
         db: DtnDatabase,
         reassembler: TransportFrameReassembler = TransportFrameReassembler(),
@@ -616,27 +827,43 @@ class WifiDirectSocketAndHostTest {
 
     private class FakeWfdDiscoveryController : WifiP2pDiscoveryController {
         var callback: WifiP2pDiscoveryController.Callback? = null
+        var startCount: Int = 0
+        var stopCount: Int = 0
         override fun start(
             serviceInstanceName: String,
             serviceType: String,
             advertisedPort: Int,
             callback: WifiP2pDiscoveryController.Callback,
         ) {
+            startCount++
             this.callback = callback
         }
 
-        override fun stop(callback: WifiP2pDiscoveryController.Callback) = Unit
+        override fun stop(callback: WifiP2pDiscoveryController.Callback) {
+            stopCount++
+        }
     }
 
     private class FakeWfdConnectionController : WifiP2pConnectionController {
         var callback: WifiP2pConnectionController.Callback? = null
+        var connecting: Boolean = false
+        val connectTargets: MutableList<String> = Collections.synchronizedList(mutableListOf())
         override fun startMonitoring(callback: WifiP2pConnectionController.Callback) {
             this.callback = callback
         }
 
-        override fun connect(deviceAddress: String, callback: WifiP2pConnectionController.Callback) = Unit
-        override fun disconnect(callback: WifiP2pConnectionController.Callback) = Unit
-        override fun stopMonitoring(callback: WifiP2pConnectionController.Callback) = Unit
+        override fun connect(deviceAddress: String, callback: WifiP2pConnectionController.Callback) {
+            connecting = true
+            connectTargets += deviceAddress
+        }
+
+        override fun disconnect(callback: WifiP2pConnectionController.Callback) {
+            connecting = false
+        }
+
+        override fun stopMonitoring(callback: WifiP2pConnectionController.Callback) {
+            connecting = false
+        }
     }
 
     private class InMemoryAesProtectionProvider : KeyProtectionProvider {

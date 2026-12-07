@@ -1,6 +1,8 @@
 package com.resqnet.app.mesh
 
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -119,15 +121,37 @@ class BleMeshNodeHost internal constructor(
         val gattResult: BleGattIncomingReceiver.StartResult,
         val advertiserResult: BleAdvertiser.StartResult?,
         val scannerResult: BleScanner.StartResult?,
+        val awaitingGattServiceRegistration: Boolean = false,
     ) {
         val allAccepted: Boolean
             get() = (gattResult is BleGattIncomingReceiver.StartResult.Starting ||
                 gattResult is BleGattIncomingReceiver.StartResult.AlreadyRunning) &&
-                (advertiserResult is BleAdvertiser.StartResult.Starting ||
-                    advertiserResult is BleAdvertiser.StartResult.AlreadyAdvertising) &&
-                (scannerResult is BleScanner.StartResult.Started ||
-                    scannerResult is BleScanner.StartResult.AlreadyScanning)
+                (
+                    awaitingGattServiceRegistration ||
+                        (
+                            (advertiserResult is BleAdvertiser.StartResult.Starting ||
+                                advertiserResult is BleAdvertiser.StartResult.AlreadyAdvertising) &&
+                                (scannerResult is BleScanner.StartResult.Started ||
+                                    scannerResult is BleScanner.StartResult.AlreadyScanning)
+                            )
+                    )
+
+        val isFullyStarted: Boolean
+            get() = !awaitingGattServiceRegistration && allAccepted
     }
+
+    private enum class StartupPhase {
+        STOPPED,
+        AWAITING_GATT_SERVICE_REGISTRATION,
+        RUNNING,
+    }
+
+    private class StartCapture(
+        var advertiserResult: BleAdvertiser.StartResult? = null,
+        var scannerResult: BleScanner.StartResult? = null,
+        var gattStartFailed: Boolean = false,
+        var deferredFailureNotified: Boolean = false,
+    )
 
     private data class TrackedPeer(
         var peer: BlePeer,
@@ -148,15 +172,25 @@ class BleMeshNodeHost internal constructor(
     private val peersById = LinkedHashMap<String, TrackedPeer>()
 
     private var activeSessionToken: Long = 0L
+    private var startupPhase: StartupPhase = StartupPhase.STOPPED
+    private var scanPausedForTransfer: Boolean = false
     private var desiredParams: DesiredRunParams? = null
+    private var activeStartCapture: StartCapture? = null
     private var activeSyncJob: Job? = null
     private var adapterStateReceiver: BroadcastReceiver? = null
 
+    fun isStarting(): Boolean = synchronized(lifecycleLock) {
+        desiredParams != null &&
+            startupPhase == StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION &&
+            (gattIncomingReceiver.isStarting() || gattIncomingReceiver.isRunning())
+    }
+
     fun isRunning(): Boolean = synchronized(lifecycleLock) {
         desiredParams != null &&
+            startupPhase == StartupPhase.RUNNING &&
             (gattIncomingReceiver.isRunning() || gattIncomingReceiver.isStarting()) &&
             (advertiser.isAdvertising() || advertiser.isStarting()) &&
-            scanner.isScanning()
+            (scanner.isScanning() || scanPausedForTransfer)
     }
 
     fun start(
@@ -164,7 +198,36 @@ class BleMeshNodeHost internal constructor(
         scanMode: Int = ScanSettings.SCAN_MODE_LOW_POWER,
         sdkInt: Int = Build.VERSION.SDK_INT,
     ): StartReport = synchronized(lifecycleLock) {
+        if (desiredParams != null &&
+            (startupPhase == StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION || isRunning())
+        ) {
+            return@synchronized StartReport(
+                gattResult = if (gattIncomingReceiver.isRunning()) {
+                    BleGattIncomingReceiver.StartResult.AlreadyRunning
+                } else {
+                    BleGattIncomingReceiver.StartResult.Starting
+                },
+                advertiserResult = when {
+                    advertiser.isAdvertising() -> BleAdvertiser.StartResult.AlreadyAdvertising
+                    advertiser.isStarting() -> BleAdvertiser.StartResult.Starting
+                    else -> null
+                },
+                scannerResult = if (scanner.isScanning() || scanPausedForTransfer) {
+                    BleScanner.StartResult.AlreadyScanning
+                } else {
+                    null
+                },
+                awaitingGattServiceRegistration =
+                startupPhase == StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION,
+            )
+        }
+
         val sessionToken = ++activeSessionToken
+        desiredParams = DesiredRunParams(
+            listener = listener,
+            scanMode = scanMode,
+            sdkInt = sdkInt,
+        )
         val report = startRadiosLocked(
             sessionToken = sessionToken,
             listener = listener,
@@ -172,13 +235,10 @@ class BleMeshNodeHost internal constructor(
             sdkInt = sdkInt,
         )
         if (report.allAccepted) {
-            desiredParams = DesiredRunParams(
-                listener = listener,
-                scanMode = scanMode,
-                sdkInt = sdkInt,
-            )
             registerAdapterReceiverLocked()
         } else {
+            startupPhase = StartupPhase.STOPPED
+            activeStartCapture = null
             desiredParams = null
             unregisterAdapterReceiverLocked()
         }
@@ -191,20 +251,53 @@ class BleMeshNodeHost internal constructor(
         scanMode: Int,
         sdkInt: Int,
     ): StartReport {
+        gattIncomingReceiver.checkStartReadiness(sdkInt)?.let { gattFailure ->
+            return StartReport(
+                gattResult = gattFailure,
+                advertiserResult = null,
+                scannerResult = null,
+            )
+        }
+        advertiser.checkStartReadiness(sdkInt)?.let { advFailure ->
+            return StartReport(
+                gattResult = mapAdvertiserFailureToGattResult(advFailure),
+                advertiserResult = advFailure,
+                scannerResult = null,
+            )
+        }
+        scanner.checkStartReadiness(scanMode = scanMode, sdkInt = sdkInt)?.let { scanFailure ->
+            return StartReport(
+                gattResult = mapScannerFailureToGattResult(scanFailure),
+                advertiserResult = null,
+                scannerResult = scanFailure,
+            )
+        }
+
+        val capture = StartCapture()
+        activeStartCapture = capture
+        startupPhase = StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION
+
         val gattResult = gattIncomingReceiver.start(
             listener = object : BleGattIncomingReceiver.Listener {
                 override fun onGattServerStarted() {
-                    if (isCurrentSession(sessionToken)) {
-                        listener.onGattServerStarted()
-                    }
+                    completeStartupAfterGattServiceAdded(
+                        sessionToken = sessionToken,
+                        listener = listener,
+                        scanMode = scanMode,
+                        sdkInt = sdkInt,
+                        capture = capture,
+                    )
                 }
 
                 override fun onGattServerFailed(errorCode: Int) {
                     val active = synchronized(lifecycleLock) {
+                        capture.gattStartFailed = true
                         if (!isCurrentSession(sessionToken)) {
                             false
                         } else {
                             activeSessionToken++
+                            startupPhase = StartupPhase.STOPPED
+                            activeStartCapture = null
                             desiredParams = null
                             stopRadiosAndTransfersLocked()
                             unregisterAdapterReceiverLocked()
@@ -224,9 +317,12 @@ class BleMeshNodeHost internal constructor(
             },
             sdkInt = sdkInt,
         )
+
         if (gattResult !is BleGattIncomingReceiver.StartResult.Starting &&
             gattResult !is BleGattIncomingReceiver.StartResult.AlreadyRunning
         ) {
+            startupPhase = StartupPhase.STOPPED
+            activeStartCapture = null
             return StartReport(
                 gattResult = gattResult,
                 advertiserResult = null,
@@ -234,74 +330,261 @@ class BleMeshNodeHost internal constructor(
             )
         }
 
-        val advertiserResult = advertiser.start(
-            listener = object : BleAdvertiser.Listener {
-                override fun onAdvertisingStarted() {
-                    if (isCurrentSession(sessionToken)) {
-                        listener.onAdvertisingStarted()
-                    }
-                }
-
-                override fun onAdvertisingFailed(errorCode: Int) {
-                    val active = synchronized(lifecycleLock) {
-                        if (!isCurrentSession(sessionToken)) {
-                            false
-                        } else {
-                            activeSessionToken++
-                            desiredParams = null
-                            stopRadiosAndTransfersLocked()
-                            unregisterAdapterReceiverLocked()
-                            true
-                        }
-                    }
-                    if (active) {
-                        listener.onAdvertisingFailed(errorCode)
-                    }
-                }
-            },
-        )
-        if (advertiserResult !is BleAdvertiser.StartResult.Starting &&
-            advertiserResult !is BleAdvertiser.StartResult.AlreadyAdvertising
+        if (gattResult is BleGattIncomingReceiver.StartResult.AlreadyRunning &&
+            startupPhase == StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION
         ) {
-            gattIncomingReceiver.stop()
-            return StartReport(
-                gattResult = gattResult,
-                advertiserResult = advertiserResult,
-                scannerResult = null,
+            completeStartupAfterGattServiceAdded(
+                sessionToken = sessionToken,
+                listener = listener,
+                scanMode = scanMode,
+                sdkInt = sdkInt,
+                capture = capture,
             )
         }
 
-        val scannerResult = scanner.start(
-            listener = object : BleScanner.Listener {
-                override fun onPeerUpdated(peer: BlePeer) {
-                    if (!isCurrentSession(sessionToken)) return
-                    recordDiscoveredPeer(peer)
-                    listener.onPeerUpdated(peer)
-                    if (autoSyncDiscoveredPeers && gattOutgoingSender != null) {
-                        scheduleOutboundSync(sessionToken)
-                    }
-                }
+        if (capture.gattStartFailed || !isCurrentSession(sessionToken)) {
+            startupPhase = StartupPhase.STOPPED
+            activeStartCapture = null
+            return StartReport(
+                gattResult = if (capture.gattStartFailed) {
+                    BleGattIncomingReceiver.StartResult.Failed(
+                        IllegalStateException("GATT service registration failed"),
+                    )
+                } else {
+                    gattResult
+                },
+                advertiserResult = capture.advertiserResult,
+                scannerResult = capture.scannerResult,
+            )
+        }
 
-                override fun onScanFailed(errorCode: Int) {
-                    if (isCurrentSession(sessionToken)) {
-                        listener.onScanFailed(errorCode)
-                    }
-                }
-            },
-            scanMode = scanMode,
-        )
-        if (scannerResult !is BleScanner.StartResult.Started &&
-            scannerResult !is BleScanner.StartResult.AlreadyScanning
-        ) {
-            advertiser.stop()
-            gattIncomingReceiver.stop()
+        val awaitingRegistration = startupPhase == StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION
+        if (!awaitingRegistration) {
+            activeStartCapture = null
         }
 
         return StartReport(
             gattResult = gattResult,
-            advertiserResult = advertiserResult,
-            scannerResult = scannerResult,
+            advertiserResult = capture.advertiserResult,
+            scannerResult = capture.scannerResult,
+            awaitingGattServiceRegistration = awaitingRegistration,
         )
+    }
+
+    private fun completeStartupAfterGattServiceAdded(
+        sessionToken: Long,
+        listener: Listener,
+        scanMode: Int,
+        sdkInt: Int,
+        capture: StartCapture,
+    ) {
+        var notifyGattStarted = false
+        var notifyAdvStartedSync = false
+        var notifyAdvFailureCode: Int? = null
+        var notifyScanFailureCode: Int? = null
+
+        synchronized(lifecycleLock) {
+            if (!isCurrentSession(sessionToken) ||
+                startupPhase != StartupPhase.AWAITING_GATT_SERVICE_REGISTRATION
+            ) {
+                return
+            }
+
+            var syncAdvStarted = false
+            var stageComplete = false
+
+            val advertiserResult = advertiser.start(
+                listener = object : BleAdvertiser.Listener {
+                    override fun onAdvertisingStarted() {
+                        val isCurrent = synchronized(lifecycleLock) {
+                            isCurrentSession(sessionToken) && startupPhase == StartupPhase.RUNNING
+                        }
+                        if (!stageComplete) {
+                            syncAdvStarted = true
+                        } else if (isCurrent) {
+                            listener.onAdvertisingStarted()
+                        }
+                    }
+
+                    override fun onAdvertisingFailed(errorCode: Int) {
+                        val active = synchronized(lifecycleLock) {
+                            if (!isCurrentSession(sessionToken)) {
+                                false
+                            } else {
+                                activeSessionToken++
+                                startupPhase = StartupPhase.STOPPED
+                                activeStartCapture = null
+                                desiredParams = null
+                                stopRadiosAndTransfersLocked()
+                                unregisterAdapterReceiverLocked()
+                                true
+                            }
+                        }
+                        if (active) {
+                            listener.onAdvertisingFailed(errorCode)
+                        }
+                    }
+                },
+                sdkInt = sdkInt,
+            )
+            capture.advertiserResult = advertiserResult
+
+            if (advertiserResult !is BleAdvertiser.StartResult.Starting &&
+                advertiserResult !is BleAdvertiser.StartResult.AlreadyAdvertising
+            ) {
+                activeSessionToken++
+                startupPhase = StartupPhase.STOPPED
+                activeStartCapture = null
+                desiredParams = null
+                stopRadiosAndTransfersLocked()
+                unregisterAdapterReceiverLocked()
+                notifyAdvFailureCode = AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR
+                return@synchronized
+            }
+
+            val scannerResult = startScannerLocked(
+                sessionToken = sessionToken,
+                listener = listener,
+                scanMode = scanMode,
+                sdkInt = sdkInt,
+            )
+            capture.scannerResult = scannerResult
+
+            if (scannerResult !is BleScanner.StartResult.Started &&
+                scannerResult !is BleScanner.StartResult.AlreadyScanning
+            ) {
+                activeSessionToken++
+                startupPhase = StartupPhase.STOPPED
+                activeStartCapture = null
+                desiredParams = null
+                stopRadiosAndTransfersLocked()
+                unregisterAdapterReceiverLocked()
+                notifyScanFailureCode = ScanCallback.SCAN_FAILED_INTERNAL_ERROR
+                return@synchronized
+            }
+
+            stageComplete = true
+            startupPhase = StartupPhase.RUNNING
+            activeStartCapture = null
+            notifyGattStarted = true
+            notifyAdvStartedSync = syncAdvStarted
+        }
+
+        if (notifyAdvFailureCode != null) {
+            listener.onAdvertisingFailed(notifyAdvFailureCode!!)
+            return
+        }
+        if (notifyScanFailureCode != null) {
+            listener.onScanFailed(notifyScanFailureCode!!)
+            return
+        }
+        if (notifyGattStarted) {
+            listener.onGattServerStarted()
+        }
+        if (notifyAdvStartedSync) {
+            listener.onAdvertisingStarted()
+        }
+    }
+
+    private fun mapAdvertiserFailureToGattResult(
+        failure: BleAdvertiser.StartResult,
+    ): BleGattIncomingReceiver.StartResult = when (failure) {
+        is BleAdvertiser.StartResult.Unsupported -> BleGattIncomingReceiver.StartResult.Unsupported
+        is BleAdvertiser.StartResult.BluetoothDisabled -> BleGattIncomingReceiver.StartResult.BluetoothDisabled
+        is BleAdvertiser.StartResult.PermissionRequired ->
+            BleGattIncomingReceiver.StartResult.PermissionRequired(failure.missingPermissions)
+        is BleAdvertiser.StartResult.Failed -> BleGattIncomingReceiver.StartResult.Failed(failure.cause)
+        else -> BleGattIncomingReceiver.StartResult.Failed(
+            IllegalStateException("BLE advertiser is unavailable"),
+        )
+    }
+
+    private fun mapScannerFailureToGattResult(
+        failure: BleScanner.StartResult,
+    ): BleGattIncomingReceiver.StartResult = when (failure) {
+        is BleScanner.StartResult.Unsupported -> BleGattIncomingReceiver.StartResult.Unsupported
+        is BleScanner.StartResult.BluetoothDisabled -> BleGattIncomingReceiver.StartResult.BluetoothDisabled
+        is BleScanner.StartResult.PermissionRequired ->
+            BleGattIncomingReceiver.StartResult.PermissionRequired(failure.missingPermissions)
+        is BleScanner.StartResult.Failed -> BleGattIncomingReceiver.StartResult.Failed(failure.cause)
+        else -> BleGattIncomingReceiver.StartResult.Failed(
+            IllegalStateException("BLE scanner is unavailable"),
+        )
+    }
+
+    private fun startScannerLocked(
+        sessionToken: Long,
+        listener: Listener,
+        scanMode: Int,
+        sdkInt: Int,
+        resumeFromPause: Boolean = false,
+    ): BleScanner.StartResult {
+        val scanListener = object : BleScanner.Listener {
+            override fun onPeerUpdated(peer: BlePeer) {
+                if (!isCurrentSession(sessionToken)) return
+                recordDiscoveredPeer(peer)
+                listener.onPeerUpdated(peer)
+                if (autoSyncDiscoveredPeers && gattOutgoingSender != null) {
+                    scheduleOutboundSync(sessionToken)
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                if (isCurrentSession(sessionToken)) {
+                    listener.onScanFailed(errorCode)
+                }
+            }
+        }
+        return if (resumeFromPause) {
+            scanner.resumeAfterTransfer(listener = scanListener, scanMode = scanMode, sdkInt = sdkInt)
+        } else {
+            scanner.start(listener = scanListener, scanMode = scanMode, sdkInt = sdkInt)
+        }
+    }
+
+    private fun pauseScanningForTransfer(sessionToken: Long) {
+        synchronized(lifecycleLock) {
+            if (!isCurrentSession(sessionToken) || startupPhase != StartupPhase.RUNNING) {
+                return
+            }
+            if (scanner.isScanning()) {
+                scanPausedForTransfer = true
+                scanner.pauseForTransfer()
+            }
+        }
+    }
+
+    private fun resumeScanningAfterTransfer(sessionToken: Long) {
+        var failedListener: Listener? = null
+        synchronized(lifecycleLock) {
+            if (!scanPausedForTransfer) {
+                return
+            }
+            scanPausedForTransfer = false
+            if (!isCurrentSession(sessionToken) || startupPhase != StartupPhase.RUNNING) {
+                return
+            }
+            val params = desiredParams ?: return
+            val scannerResult = startScannerLocked(
+                sessionToken = sessionToken,
+                listener = params.listener,
+                scanMode = params.scanMode,
+                sdkInt = params.sdkInt,
+                resumeFromPause = true,
+            )
+            if (scannerResult !is BleScanner.StartResult.Started &&
+                scannerResult !is BleScanner.StartResult.AlreadyScanning
+            ) {
+                activeSessionToken++
+                startupPhase = StartupPhase.STOPPED
+                activeStartCapture = null
+                desiredParams = null
+                stopRadiosAndTransfersLocked()
+                unregisterAdapterReceiverLocked()
+                failedListener = params.listener
+            }
+        }
+        failedListener?.onScanFailed(ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
     }
 
     suspend fun flushQueuedToPeer(
@@ -309,12 +592,20 @@ class BleMeshNodeHost internal constructor(
         maxBatchCount: Int = BleGattOutgoingSender.DEFAULT_MAX_BATCH_COUNT,
         reachedGateway: Boolean = false,
         sdkInt: Int = Build.VERSION.SDK_INT,
-    ): OutboundMeshTransferResult? = gattOutgoingSender?.flushPendingToPeer(
-        peer = peer,
-        maxBatchCount = maxBatchCount,
-        reachedGateway = reachedGateway,
-        sdkInt = sdkInt,
-    )
+    ): OutboundMeshTransferResult? {
+        val sender = gattOutgoingSender ?: return null
+        val sessionToken = synchronized(lifecycleLock) {
+            if (startupPhase == StartupPhase.RUNNING) activeSessionToken else null
+        }
+        return sender.flushPendingToPeer(
+            peer = peer,
+            maxBatchCount = maxBatchCount,
+            reachedGateway = reachedGateway,
+            sdkInt = sdkInt,
+            onBeforeSessionOpen = sessionToken?.let { token -> { pauseScanningForTransfer(token) } },
+            onAfterSessionClose = sessionToken?.let { token -> { resumeScanningAfterTransfer(token) } },
+        )
+    }
 
     fun activePeersSnapshot(): List<BlePeer> {
         val now = elapsedRealtimeMillis()
@@ -349,6 +640,8 @@ class BleMeshNodeHost internal constructor(
             -> {
                 val listener = synchronized(lifecycleLock) {
                     activeSessionToken++
+                    startupPhase = StartupPhase.STOPPED
+                    activeStartCapture = null
                     stopRadiosAndTransfersLocked()
                     synchronized(peerLock) {
                         peersById.clear()
@@ -361,7 +654,7 @@ class BleMeshNodeHost internal constructor(
             BluetoothAdapter.STATE_ON -> {
                 val params = synchronized(lifecycleLock) {
                     val saved = desiredParams ?: return
-                    if (!isRunning()) {
+                    if (startupPhase == StartupPhase.STOPPED && !isRunning() && !isStarting()) {
                         val token = ++activeSessionToken
                         val restart = startRadiosLocked(
                             sessionToken = token,
@@ -370,13 +663,10 @@ class BleMeshNodeHost internal constructor(
                             sdkInt = saved.sdkInt,
                         )
                         if (!restart.allAccepted) {
-                            // Keep desiredParams null if permanent permission/hardware failure on restart
-                            if (restart.gattResult is BleGattIncomingReceiver.StartResult.PermissionRequired ||
-                                restart.gattResult is BleGattIncomingReceiver.StartResult.Unsupported
-                            ) {
-                                desiredParams = null
-                                unregisterAdapterReceiverLocked()
-                            }
+                            startupPhase = StartupPhase.STOPPED
+                            activeStartCapture = null
+                            desiredParams = null
+                            unregisterAdapterReceiverLocked()
                         }
                     }
                     saved
@@ -389,6 +679,8 @@ class BleMeshNodeHost internal constructor(
     fun stop() {
         synchronized(lifecycleLock) {
             activeSessionToken++
+            startupPhase = StartupPhase.STOPPED
+            activeStartCapture = null
             desiredParams = null
             unregisterAdapterReceiverLocked()
             stopRadiosAndTransfersLocked()
@@ -399,6 +691,7 @@ class BleMeshNodeHost internal constructor(
     }
 
     private fun stopRadiosAndTransfersLocked() {
+        scanPausedForTransfer = false
         activeSyncJob?.cancel()
         activeSyncJob = null
         gattOutgoingSender?.cancelActiveTransfers()
@@ -480,6 +773,8 @@ class BleMeshNodeHost internal constructor(
                             maxBatchCount = BleGattOutgoingSender.DEFAULT_MAX_BATCH_COUNT,
                             reachedGateway = false,
                             sdkInt = params.sdkInt,
+                            onBeforeSessionOpen = { pauseScanningForTransfer(sessionToken) },
+                            onAfterSessionClose = { resumeScanningAfterTransfer(sessionToken) },
                         )
                     } catch (cancelled: CancellationException) {
                         throw cancelled

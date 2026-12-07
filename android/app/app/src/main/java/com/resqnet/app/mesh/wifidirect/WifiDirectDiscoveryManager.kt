@@ -513,6 +513,7 @@ class WifiDirectDiscoveryManager internal constructor(
             }
 
             override fun onP2pStateChanged(enabled: Boolean) {
+                var stoppedSession: DiscoverySession? = null
                 val activeListener = synchronized(lock) {
                     val current = activeSession
                     if (current == null || current.id != session.id) {
@@ -521,10 +522,18 @@ class WifiDirectDiscoveryManager internal constructor(
                         if (!enabled) {
                             activeSession = null
                             state = State.STOPPED
+                            stoppedSession = current
                         }
                         current.listener
                     }
                 } ?: return
+                if (stoppedSession != null) {
+                    try {
+                        discoveryController.stop(stoppedSession!!.callback)
+                    } catch (_: SecurityException) {
+                    } catch (_: IllegalStateException) {
+                    }
+                }
                 activeListener.onP2pStateChanged(enabled)
             }
 

@@ -59,6 +59,8 @@ class MeshToDtnIngressBridge(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val safeLogger: (String) -> Unit = {},
 ) {
+    @Volatile
+    internal var onEnvelopeEnqueuedListener: ((MeshIngressOutcome.Enqueued) -> Unit)? = null
 
     suspend fun onIncomingFrameChunk(
         peerSessionKey: String,
@@ -138,10 +140,12 @@ class MeshToDtnIngressBridge(
                 safeLogger(
                     "event=ENVELOPE_STORED stage=DTN_PERSISTENCE messageId=${validated.dtnEnvelope.messageId} sizeBytes=${rawEnvelopeBytes.size}",
                 )
-                MeshIngressOutcome.Enqueued(
+                val outcome = MeshIngressOutcome.Enqueued(
                     envelope = ingressResult.envelope,
                     decision = ingressResult.decision,
                 )
+                onEnvelopeEnqueuedListener?.invoke(outcome)
+                outcome
             }
 
             is DtnIngressResult.Rejected -> {

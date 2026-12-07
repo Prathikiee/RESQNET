@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -23,6 +24,7 @@ import com.resqnet.app.mesh.BleMeshNodeHost
 import com.resqnet.app.mesh.adapter.BleAdapterManager
 import com.resqnet.app.mesh.advertiser.BleAdvertiseController
 import com.resqnet.app.mesh.advertiser.BleAdvertiser
+import com.resqnet.app.mesh.config.MeshProtocolConfig
 import com.resqnet.app.mesh.ingress.Dec06BinaryWireEnvelopeCodec
 import com.resqnet.app.mesh.ingress.InboundEnvelopeValidator
 import com.resqnet.app.mesh.ingress.MeshIngressOutcome
@@ -387,24 +389,42 @@ class BleGattOutgoingSenderAndHostTest {
             ),
         )
 
+        val gattFailedErrors = mutableListOf<Int>()
+        val scanFailedErrors = mutableListOf<Int>()
         val report = host.start(
             object : BleMeshNodeHost.Listener {
                 override fun onGattServerStarted() = Unit
-                override fun onGattServerFailed(errorCode: Int) = Unit
+                override fun onGattServerFailed(errorCode: Int) {
+                    gattFailedErrors.add(errorCode)
+                }
                 override fun onAdvertisingStarted() = Unit
                 override fun onAdvertisingFailed(errorCode: Int) = Unit
                 override fun onPeerUpdated(peer: BlePeer) = Unit
-                override fun onScanFailed(errorCode: Int) = Unit
+                override fun onScanFailed(errorCode: Int) {
+                    scanFailedErrors.add(errorCode)
+                }
                 override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
             },
             sdkInt = 35,
         )
 
-        assertFalse(report.allAccepted)
+        // Advertising and scanning must NOT start until GATT service registration confirms success
+        assertTrue(report.awaitingGattServiceRegistration)
+        assertTrue(host.isStarting())
+        assertTrue(advController.callbacks.isEmpty())
+        assertFalse(host.advertiser.isAdvertising())
+        assertFalse(host.advertiser.isStarting())
+
+        // Once GATT service registration confirms, advertiser starts and scanner failure rolls everything back
+        gattController.callback!!.onStarted()
+        assertFalse(host.isStarting())
+        assertFalse(host.isRunning())
         assertFalse(host.gattIncomingReceiver.isRunning())
         assertFalse(host.advertiser.isAdvertising())
         assertTrue(advController.stopped)
         assertTrue(gattController.stopped)
+        assertEquals(1, scanFailedErrors.size)
+        assertTrue(gattFailedErrors.isEmpty())
     }
 
     @Test
@@ -834,8 +854,14 @@ class BleGattOutgoingSenderAndHostTest {
         }
 
         // 1. Async advertising failure rolls back GATT server and scanner cleanly
-        assertTrue(host.start(listener, sdkInt = 35).allAccepted)
+        val firstStartReport = host.start(listener, sdkInt = 35)
+        assertTrue(firstStartReport.allAccepted)
+        assertTrue(firstStartReport.awaitingGattServiceRegistration)
+        assertTrue(host.isStarting())
+        assertTrue(advController.callbacks.isEmpty())
+        assertTrue(scanController.callbacks.isEmpty())
         gattController.callback!!.onStarted()
+        assertFalse(host.isStarting())
         advController.callbacks.last().onStartFailed(3)
         assertEquals(listOf(3), advErrors)
         assertFalse(host.isRunning())
@@ -843,10 +869,13 @@ class BleGattOutgoingSenderAndHostTest {
         assertFalse(host.scanner.isScanning())
 
         // 2. Restart cleanly, discover peer -> fails first open -> cooldown prevents rapid spam -> succeeds after backoff
-        assertTrue(host.start(listener, sdkInt = 35).allAccepted)
+        val secondStartReport = host.start(listener, sdkInt = 35)
+        assertTrue(secondStartReport.allAccepted)
+        assertTrue(host.isStarting())
         gattController.callback!!.onStarted()
         advController.callbacks.last().onStarted()
         assertTrue(host.isRunning())
+        assertFalse(host.isStarting())
 
         val dev = remoteDevice("AA:BB:CC:DD:EE:88")
         scanController.callbacks.last().onDeviceFound(dev, -60, 100L)
@@ -890,6 +919,358 @@ class BleGattOutgoingSenderAndHostTest {
 
         host.stop()
         assertFalse(host.isRunning())
+    }
+
+    @Test
+    fun bleMeshNodeHostSequencesGattRegistrationBeforeAdvertisingAndScanning() {
+        prepareReadyBleDevice()
+        val events = mutableListOf<String>()
+        lateinit var gattCallback: BleGattServerController.Callback
+        val gattController = object : BleGattServerController {
+            override fun start(serviceUuid: UUID, incomingCharacteristicUuid: UUID, callback: BleGattServerController.Callback) {
+                events.add("gatt_start")
+                gattCallback = callback
+            }
+
+            override fun sendResponse(device: BluetoothDevice, requestId: Int, status: Int, offset: Int, value: ByteArray?) = Unit
+            override fun stop(callback: BleGattServerController.Callback) {
+                events.add("gatt_stop")
+            }
+        }
+        val advController = object : BleAdvertiseController {
+            override fun start(serviceUuid: UUID, callback: BleAdvertiseController.Callback) {
+                events.add("adv_start")
+                callback.onStarted()
+            }
+
+            override fun stop(callback: BleAdvertiseController.Callback) {
+                events.add("adv_stop")
+            }
+        }
+        val scanController = object : BleScanController {
+            override fun start(serviceUuid: UUID, scanMode: Int, callback: BleScanController.Callback) {
+                events.add("scan_start")
+            }
+
+            override fun stop(callback: BleScanController.Callback) {
+                events.add("scan_stop")
+            }
+        }
+        val ingress = SecureDtnIngress(
+            database = receiverDb,
+            securityPort = CoordinatorMeshIncomingSecurityPort(
+                SecurityVerificationCoordinator(
+                    signatureVerifier = TinkEd25519SignatureVerifier(),
+                    senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                    replayDetector = DefaultReplayDetector(
+                        FailClosedReplayRecordStoreAdapter(RoomReplayRecordStore(receiverDb, receiverDb.dedupDao())),
+                    ),
+                ),
+            ),
+        )
+        val host = BleMeshNodeHost(
+            config = BleMeshEndpointConfig(serviceUuid = serviceUuid, incomingCharacteristicUuid = charUuid),
+            advertiser = BleAdvertiser(serviceUuid, BleAdapterManager(context), advController),
+            scanner = BleScanner(context, serviceUuid, BleAdapterManager(context), scanController),
+            gattIncomingReceiver = BleGattIncomingReceiver(
+                serviceUuid = serviceUuid,
+                incomingCharacteristicUuid = charUuid,
+                ingressBridge = MeshToDtnIngressBridge(ingress, Dec06BinaryWireEnvelopeCodec()),
+                adapterManager = BleAdapterManager(context),
+                gattController = gattController,
+                coroutineScope = scope,
+            ),
+            coroutineScope = scope,
+            monitorAdapterState = false,
+        )
+
+        val report = host.start(
+            object : BleMeshNodeHost.Listener {
+                override fun onGattServerStarted() {
+                    events.add("listener_gatt_started")
+                }
+
+                override fun onGattServerFailed(errorCode: Int) {
+                    events.add("listener_gatt_failed:$errorCode")
+                }
+
+                override fun onAdvertisingStarted() {
+                    events.add("listener_adv_started")
+                }
+
+                override fun onAdvertisingFailed(errorCode: Int) = Unit
+                override fun onPeerUpdated(peer: BlePeer) = Unit
+                override fun onScanFailed(errorCode: Int) = Unit
+                override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+            },
+            sdkInt = 35,
+        )
+
+        assertTrue(report.awaitingGattServiceRegistration)
+        assertTrue(report.allAccepted)
+        assertFalse(report.isFullyStarted)
+        assertTrue(host.isStarting())
+        assertFalse(host.isRunning())
+        assertEquals(listOf("gatt_start"), events)
+
+        // Calling start again while awaiting registration must NOT re-open GATT or start adv/scan prematurely
+        val duplicateReport = host.start(
+            object : BleMeshNodeHost.Listener {
+                override fun onGattServerStarted() = Unit
+                override fun onGattServerFailed(errorCode: Int) = Unit
+                override fun onAdvertisingStarted() = Unit
+                override fun onAdvertisingFailed(errorCode: Int) = Unit
+                override fun onPeerUpdated(peer: BlePeer) = Unit
+                override fun onScanFailed(errorCode: Int) = Unit
+                override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+            },
+            sdkInt = 35,
+        )
+        assertTrue(duplicateReport.awaitingGattServiceRegistration)
+        assertEquals(listOf("gatt_start"), events)
+
+        // GATT service added callback confirms GATT_SUCCESS -> advertising and scanning launch strictly afterwards
+        gattCallback.onStarted()
+
+        assertFalse(host.isStarting())
+        assertTrue(host.isRunning())
+        assertEquals(
+            listOf("gatt_start", "adv_start", "scan_start", "listener_gatt_started", "listener_adv_started"),
+            events,
+        )
+
+        host.stop()
+        assertFalse(host.isRunning())
+        assertFalse(host.isStarting())
+    }
+
+    @Test
+    fun bleMeshNodeHostReportsFailureAndCleansUpWhenGattServiceRegistrationFailsOrStoppedEarly() {
+        prepareReadyBleDevice()
+        val gattController = FakeGattServerController()
+        val advController = FakeAdvertiseController()
+        val scanController = FakeScanController()
+        val ingress = SecureDtnIngress(
+            database = receiverDb,
+            securityPort = CoordinatorMeshIncomingSecurityPort(
+                SecurityVerificationCoordinator(
+                    signatureVerifier = TinkEd25519SignatureVerifier(),
+                    senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                    replayDetector = DefaultReplayDetector(
+                        FailClosedReplayRecordStoreAdapter(RoomReplayRecordStore(receiverDb, receiverDb.dedupDao())),
+                    ),
+                ),
+            ),
+        )
+        val host = BleMeshNodeHost(
+            config = BleMeshEndpointConfig(serviceUuid = serviceUuid, incomingCharacteristicUuid = charUuid),
+            advertiser = BleAdvertiser(serviceUuid, BleAdapterManager(context), advController),
+            scanner = BleScanner(context, serviceUuid, BleAdapterManager(context), scanController),
+            gattIncomingReceiver = BleGattIncomingReceiver(
+                serviceUuid = serviceUuid,
+                incomingCharacteristicUuid = charUuid,
+                ingressBridge = MeshToDtnIngressBridge(ingress, Dec06BinaryWireEnvelopeCodec()),
+                adapterManager = BleAdapterManager(context),
+                gattController = gattController,
+                coroutineScope = scope,
+            ),
+            coroutineScope = scope,
+            monitorAdapterState = false,
+        )
+
+        val gattErrors = mutableListOf<Int>()
+        var gattStartedCount = 0
+        val listener = object : BleMeshNodeHost.Listener {
+            override fun onGattServerStarted() {
+                gattStartedCount++
+            }
+
+            override fun onGattServerFailed(errorCode: Int) {
+                gattErrors.add(errorCode)
+            }
+
+            override fun onAdvertisingStarted() = Unit
+            override fun onAdvertisingFailed(errorCode: Int) = Unit
+            override fun onPeerUpdated(peer: BlePeer) = Unit
+            override fun onScanFailed(errorCode: Int) = Unit
+            override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+        }
+
+        // Case 1: Service registration fails asynchronously -> no advertising/scanning, failure reported, clean state
+        val start1 = host.start(listener, sdkInt = 35)
+        assertTrue(start1.awaitingGattServiceRegistration)
+        assertTrue(host.isStarting())
+
+        gattController.callback!!.onStartFailed(BluetoothGatt.GATT_FAILURE)
+
+        assertEquals(listOf(BluetoothGatt.GATT_FAILURE), gattErrors)
+        assertEquals(0, gattStartedCount)
+        assertTrue(advController.callbacks.isEmpty())
+        assertTrue(scanController.callbacks.isEmpty())
+        assertFalse(host.isStarting())
+        assertFalse(host.isRunning())
+        assertFalse(host.gattIncomingReceiver.isRunning())
+        assertFalse(host.gattIncomingReceiver.isStarting())
+
+        // Case 2: Stopped before onServiceAdded fires -> GATT cleaned up and stale callback is ignored
+        val start2 = host.start(listener, sdkInt = 35)
+        assertTrue(start2.awaitingGattServiceRegistration)
+        assertTrue(host.isStarting())
+        val staleCallback = gattController.callback!!
+        host.stop()
+
+        assertTrue(gattController.stopped)
+        assertFalse(host.isStarting())
+        assertFalse(host.isRunning())
+
+        staleCallback.onStarted()
+        assertEquals(0, gattStartedCount)
+        assertTrue(advController.callbacks.isEmpty())
+        assertTrue(scanController.callbacks.isEmpty())
+    }
+
+    @Test
+    fun bleMeshNodeHostPausesScanningDuringActiveGattTransferAndResumesAfterward() = runBlocking {
+        prepareReadyBleDevice()
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val queue = DtnQueueManager(senderDb)
+        val gattController = FakeGattServerController()
+        val advController = FakeAdvertiseController()
+        val scanController = object : BleScanController {
+            val callbacks = mutableListOf<BleScanController.Callback>()
+            override fun start(serviceUuid: UUID, scanMode: Int, callback: BleScanController.Callback) {
+                callbacks.add(callback)
+                events.add("scan_start")
+            }
+
+            override fun stop(callback: BleScanController.Callback) {
+                events.add("scan_stop")
+            }
+        }
+
+        var capturedRequestedMtu = -1
+        var isRunningDuringTransfer = false
+        lateinit var hostRef: BleMeshNodeHost
+
+        val outgoingSender = BleGattOutgoingSender(
+            serviceUuid = serviceUuid,
+            incomingCharacteristicUuid = charUuid,
+            dtnTransportBridge = queue,
+            adapterManager = BleAdapterManager(context),
+            clientController = object : BleGattClientController {
+                override suspend fun sendFrames(
+                    device: BluetoothDevice,
+                    serviceUuid: UUID,
+                    characteristicUuid: UUID,
+                    frames: List<ByteArray>,
+                    writeTimeoutMillis: Long,
+                ): Boolean = false
+
+                override suspend fun openSession(
+                    device: BluetoothDevice,
+                    serviceUuid: UUID,
+                    characteristicUuid: UUID,
+                    requestedMtu: Int,
+                    defaultMtu: Int,
+                    connectTimeoutMillis: Long,
+                ): BleGattClientSession {
+                    capturedRequestedMtu = requestedMtu
+                    events.add("open_session")
+                    isRunningDuringTransfer = hostRef.isRunning()
+                    return object : BleGattClientSession {
+                        override val negotiatedMtu: Int = 517
+
+                        override suspend fun sendFrames(
+                            frames: List<ByteArray>,
+                            transferTimeoutMillis: Long,
+                            maxChunkRetries: Int,
+                        ): BleGattFrameSendStatus {
+                            events.add("send_frames:${frames.size}")
+                            assertTrue(frames.all { it.size <= 512 })
+                            return BleGattFrameSendStatus.SENT
+                        }
+
+                        override fun close() {
+                            events.add("close_session")
+                        }
+                    }
+                }
+            },
+        )
+        val ingress = SecureDtnIngress(
+            database = receiverDb,
+            securityPort = CoordinatorMeshIncomingSecurityPort(
+                SecurityVerificationCoordinator(
+                    signatureVerifier = TinkEd25519SignatureVerifier(),
+                    senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                    replayDetector = DefaultReplayDetector(
+                        FailClosedReplayRecordStoreAdapter(RoomReplayRecordStore(receiverDb, receiverDb.dedupDao())),
+                    ),
+                ),
+            ),
+        )
+        hostRef = BleMeshNodeHost(
+            config = MeshProtocolConfig.defaultBleEndpointConfig(),
+            advertiser = BleAdvertiser(serviceUuid, BleAdapterManager(context), advController),
+            scanner = BleScanner(context, serviceUuid, BleAdapterManager(context), scanController),
+            gattIncomingReceiver = BleGattIncomingReceiver(
+                serviceUuid = serviceUuid,
+                incomingCharacteristicUuid = charUuid,
+                ingressBridge = MeshToDtnIngressBridge(ingress, Dec06BinaryWireEnvelopeCodec()),
+                adapterManager = BleAdapterManager(context),
+                gattController = gattController,
+                coroutineScope = scope,
+            ),
+            gattOutgoingSender = outgoingSender,
+            coroutineScope = scope,
+            autoSyncDiscoveredPeers = true,
+            monitorAdapterState = false,
+            peerSyncCooldownMillis = 0L,
+        )
+
+        val transferDone = CompletableDeferred<OutboundMeshTransferResult>()
+        hostRef.start(
+            object : BleMeshNodeHost.Listener {
+                override fun onGattServerStarted() = Unit
+                override fun onGattServerFailed(errorCode: Int) = Unit
+                override fun onAdvertisingStarted() = Unit
+                override fun onAdvertisingFailed(errorCode: Int) = Unit
+                override fun onPeerUpdated(peer: BlePeer) = Unit
+                override fun onScanFailed(errorCode: Int) = Unit
+                override fun onEnvelopeIngested(outcome: MeshIngressOutcome) = Unit
+                override fun onOutboundTransferCompleted(peer: BlePeer, result: OutboundMeshTransferResult) {
+                    if (!transferDone.isCompleted) {
+                        transferDone.complete(result)
+                    }
+                }
+            },
+            sdkInt = 35,
+        )
+        gattController.callback!!.onStarted()
+        advController.callbacks.last().onStarted()
+        assertEquals(listOf("scan_start"), events)
+
+        // Empty queue: scanning is NOT needlessly stopped/restarted when peer is spotted
+        val remote = remoteDevice("AA:BB:CC:DD:EE:99")
+        scanController.callbacks.last().onDeviceFound(remote, -55, 100L)
+        withTimeout(2_000L) { transferDone.await() }
+        assertEquals(listOf("scan_start"), events)
+
+        // Enqueue an envelope and re-flush -> must request MTU 517, pause scan before openSession, and resume after
+        queue.enqueueOutboundEnvelope(
+            sampleDtnEnvelope("scan-pause-1", com.resqnet.app.dtn.model.DtnPriority.CRITICAL),
+        )
+        val res = hostRef.flushQueuedToPeer(BlePeer("peer-pause", -55, 200L, remote), sdkInt = 35)
+        assertTrue(res is OutboundMeshTransferResult.Completed && res.succeededCount == 1)
+        assertEquals(517, capturedRequestedMtu)
+        assertTrue(isRunningDuringTransfer)
+        assertTrue(hostRef.scanner.isScanning())
+        assertEquals(
+            listOf("scan_start", "scan_stop", "open_session", "send_frames:1", "close_session", "scan_start"),
+            events,
+        )
+
+        hostRef.stop()
     }
 
     @Test

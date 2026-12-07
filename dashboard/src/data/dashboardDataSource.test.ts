@@ -109,4 +109,68 @@ describe("dashboardDataSource", () => {
     );
     await expect(ds.getDashboardData()).rejects.toThrow("HTTP 503");
   });
+
+  it("parses validated locationDetails, description, batteryLevelPercent, and server_time fail-closed", () => {
+    const parsed = parseBackendDashboardPayload({
+      alerts: [
+        {
+          id: "live-1",
+          type: "Medical",
+          description: "Emergency near east gate",
+          location: "12.9716, 77.5946 (±8m)",
+          locationDetails: {
+            status: "LOCATION_AVAILABLE",
+            latitude: 12.9716,
+            longitude: 77.5946,
+            accuracy_meters: 8,
+            timestamp: "2026-12-07T14:55:00Z",
+          },
+          time: "2026-12-07T14:55:02Z",
+          priority: "Critical",
+          batteryLevelPercent: 81,
+          deliveryState: "DELIVERED_TO_DASHBOARD",
+          securityMetadata: {
+            signatureState: "SIGNATURE_VERIFIED",
+            senderAuthorizationState: "SENDER_AUTHORIZED",
+            payloadState: "DECRYPTED_SUCCESS",
+            replayState: "CLEAR",
+          },
+        },
+      ],
+      networkNodes: [],
+      gatewayStatus: { connectionState: "Connected", detail: "Online" },
+      securityFeedStatus: "connected",
+      securityEvents: [],
+      server_time: "2026-12-07T14:55:05Z",
+    });
+
+    expect(parsed.serverTime).toBe("2026-12-07T14:55:05Z");
+    expect(parsed.alerts[0]?.description).toBe("Emergency near east gate");
+    expect(parsed.alerts[0]?.batteryLevelPercent).toBe(81);
+    expect(parsed.alerts[0]?.locationDetails?.latitude).toBe(12.9716);
+    expect(parsed.alerts[0]?.verificationStatus).toBe("Verified");
+
+    expect(() =>
+      parseBackendDashboardPayload({
+        alerts: [
+          {
+            id: "bad-coords",
+            type: "Fire",
+            location: "Invalid",
+            locationDetails: {
+              status: "LOCATION_AVAILABLE",
+              latitude: 120,
+              longitude: 77,
+            },
+            time: "2026-12-07T14:55:02Z",
+            priority: "High",
+          },
+        ],
+        networkNodes: [],
+        gatewayStatus: null,
+        securityFeedStatus: "not-connected",
+        securityEvents: [],
+      }),
+    ).toThrow("coordinates are out of range");
+  });
 });

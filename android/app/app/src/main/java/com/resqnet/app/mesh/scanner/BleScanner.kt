@@ -10,6 +10,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
 import android.os.ParcelUuid
 import android.os.SystemClock
 import com.resqnet.app.mesh.adapter.BleAdapterManager
@@ -234,11 +235,40 @@ class BleScanner internal constructor(
 
     private var nextSessionId = 1L
     private var activeSession: ScanSession? = null
+    private val pausedPeerIdsByAddress: MutableMap<String, String> = mutableMapOf()
 
     fun isScanning(): Boolean =
         synchronized(lock) {
             activeSession != null
         }
+
+    fun checkStartReadiness(
+        scanMode: Int = ScanSettings.SCAN_MODE_BALANCED,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): StartResult? {
+        if (
+            scanMode != ScanSettings.SCAN_MODE_LOW_POWER &&
+            scanMode != ScanSettings.SCAN_MODE_BALANCED &&
+            scanMode != ScanSettings.SCAN_MODE_LOW_LATENCY
+        ) {
+            return StartResult.Failed(
+                IllegalArgumentException("Unsupported BLE scan mode")
+            )
+        }
+
+        val status = adapterManager.getStatus(
+            setOf(BlePermissionManager.Capability.SCAN),
+            sdkInt = sdkInt,
+        )
+
+        return when (status.state) {
+            BleAdapterManager.State.UNSUPPORTED -> StartResult.Unsupported
+            BleAdapterManager.State.PERMISSION_REQUIRED ->
+                StartResult.PermissionRequired(status.missingPermissions)
+            BleAdapterManager.State.BLUETOOTH_DISABLED -> StartResult.BluetoothDisabled
+            BleAdapterManager.State.READY -> null
+        }
+    }
 
     /**
      * Starts scanning using balanced power mode by default.
@@ -246,40 +276,37 @@ class BleScanner internal constructor(
     fun start(
         listener: Listener,
         scanMode: Int = ScanSettings.SCAN_MODE_BALANCED,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): StartResult = startInternal(
+        listener = listener,
+        scanMode = scanMode,
+        sdkInt = sdkInt,
+        preservePausedPeerIds = false,
+    )
+
+    internal fun resumeAfterTransfer(
+        listener: Listener,
+        scanMode: Int = ScanSettings.SCAN_MODE_BALANCED,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): StartResult = startInternal(
+        listener = listener,
+        scanMode = scanMode,
+        sdkInt = sdkInt,
+        preservePausedPeerIds = true,
+    )
+
+    private fun startInternal(
+        listener: Listener,
+        scanMode: Int,
+        sdkInt: Int,
+        preservePausedPeerIds: Boolean,
     ): StartResult = synchronized(operationLock) {
 
         if (isScanning()) {
             return@synchronized StartResult.AlreadyScanning
         }
 
-        if (
-            scanMode != ScanSettings.SCAN_MODE_LOW_POWER &&
-            scanMode != ScanSettings.SCAN_MODE_BALANCED &&
-            scanMode != ScanSettings.SCAN_MODE_LOW_LATENCY
-        ) {
-            return@synchronized StartResult.Failed(
-                IllegalArgumentException("Unsupported BLE scan mode")
-            )
-        }
-
-        val status = adapterManager.getStatus(
-            setOf(BlePermissionManager.Capability.SCAN)
-        )
-
-        when (status.state) {
-            BleAdapterManager.State.UNSUPPORTED ->
-                return@synchronized StartResult.Unsupported
-
-            BleAdapterManager.State.PERMISSION_REQUIRED ->
-                return@synchronized StartResult.PermissionRequired(
-                    status.missingPermissions
-                )
-
-            BleAdapterManager.State.BLUETOOTH_DISABLED ->
-                return@synchronized StartResult.BluetoothDisabled
-
-            BleAdapterManager.State.READY -> Unit
-        }
+        checkStartReadiness(scanMode = scanMode, sdkInt = sdkInt)?.let { return@synchronized it }
 
         lateinit var session: ScanSession
 
@@ -306,10 +333,17 @@ class BleScanner internal constructor(
         }
 
         session = synchronized(lock) {
+            val initialPeerIds = if (preservePausedPeerIds) {
+                HashMap(pausedPeerIdsByAddress).also { pausedPeerIdsByAddress.clear() }
+            } else {
+                pausedPeerIdsByAddress.clear()
+                mutableMapOf()
+            }
             val newSession = ScanSession(
                 id = nextSessionId++,
                 listener = listener,
                 callback = callback,
+                peerIdsByAddress = initialPeerIds,
             )
 
             activeSession = newSession
@@ -342,11 +376,35 @@ class BleScanner internal constructor(
     }
 
     /**
+     * Temporarily pauses scanning while keeping ephemeral peer-ID mappings intact for seamless
+     * transfer backoff and cooldown continuity on [resumeAfterTransfer].
+     */
+    internal fun pauseForTransfer(): Boolean = synchronized(operationLock) {
+        val session = synchronized(lock) {
+            val current = activeSession ?: return@synchronized null
+            pausedPeerIdsByAddress.clear()
+            pausedPeerIdsByAddress.putAll(current.peerIdsByAddress)
+            activeSession = null
+            current
+        } ?: return@synchronized false
+
+        return@synchronized try {
+            scanController.stop(session.callback)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
+    /**
      * Stops the active BLE scan.
      */
     fun stop(): Boolean = synchronized(operationLock) {
 
         val session = synchronized(lock) {
+            pausedPeerIdsByAddress.clear()
             val current = activeSession
             activeSession = null
             current

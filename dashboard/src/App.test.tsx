@@ -613,4 +613,110 @@ describe("RESQNET dashboard", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Feed unavailable")).toBeInTheDocument();
   });
+
+  it("renders delivery state, security breakdown, and live GPS coordinates plot for verified backend alerts", async () => {
+    await renderDashboard(
+      backendData({
+        alerts: [
+          {
+            id: "GW-SOS-42",
+            type: "Medical",
+            description: "Patient unconscious near west gate",
+            location: "12.9716, 77.5946 (±6m)",
+            locationDetails: {
+              status: "LOCATION_AVAILABLE",
+              latitude: 12.9716,
+              longitude: 77.5946,
+              accuracyMeters: 6,
+            },
+            time: "2026-12-07T15:00:00Z",
+            priority: "Critical",
+            deliveryState: "DELIVERED_TO_DASHBOARD",
+            batteryLevelPercent: 72,
+            securityMetadata: {
+              signatureState: "SIGNATURE_VERIFIED",
+              senderAuthorizationState: "SENDER_AUTHORIZED",
+              payloadState: "DECRYPTED_SUCCESS",
+              replayState: "CLEAR",
+            },
+            verificationStatus: "Verified",
+          },
+        ],
+        gatewayStatus: {
+          connectionState: "Connected",
+          detail: "Local Gateway listening",
+        },
+        securityFeedStatus: "connected",
+        securityEvents: [],
+      }),
+    );
+
+    expect(screen.getByText("Patient unconscious near west gate")).toBeInTheDocument();
+    expect(screen.getByText("DELIVERED_TO_DASHBOARD")).toBeInTheDocument();
+    expect(screen.getByText("SIGNATURE_VERIFIED")).toBeInTheDocument();
+    expect(screen.getByText("SENDER_AUTHORIZED")).toBeInTheDocument();
+    expect(screen.getByText("DECRYPTED_SUCCESS")).toBeInTheDocument();
+    expect(screen.getByText("CLEAR")).toBeInTheDocument();
+    expect(screen.getByText("Battery 72%")).toBeInTheDocument();
+    expect(screen.getByText("Live Gateway · Connected")).toBeInTheDocument();
+
+    const mapPanel = screen.getByRole("article", { name: "Incident map" });
+    expect(
+      within(mapPanel).getByRole("img", { name: "Verified incident coordinates plot" }),
+    ).toBeInTheDocument();
+    expect(within(mapPanel).getByText(/12\.9716/)).toBeInTheDocument();
+    expect(within(mapPanel).queryByText("NO LIVE LOCATIONS")).not.toBeInTheDocument();
+  });
+
+  it("connects to a live HTTP Gateway URL at runtime and can switch back to Demo Data", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        alerts: [
+          {
+            id: "LIVE-HTTP-1",
+            type: "Fire",
+            description: "Live HTTP Gateway incident",
+            location: "Location unavailable",
+            time: "2026-12-07T15:05:00Z",
+            priority: "Critical",
+            deliveryState: "DELIVERED_TO_DASHBOARD",
+            securityMetadata: {
+              signatureState: "SIGNATURE_VERIFIED",
+              senderAuthorizationState: "SENDER_AUTHORIZED",
+              payloadState: "DECRYPTED_SUCCESS",
+              replayState: "CLEAR",
+            },
+          },
+        ],
+        networkNodes: [{ id: "gw-local", name: "Gateway Node", status: "Online" }],
+        gatewayStatus: { connectionState: "Connected", detail: "Online at 127.0.0.1:8080" },
+        securityFeedStatus: "connected",
+        securityEvents: [],
+      }),
+    } as Response);
+
+    try {
+      await renderDashboard(demoDashboardData);
+      expect(screen.getByText("Demo mode · Not connected")).toBeInTheDocument();
+
+      await user.type(
+        screen.getByLabelText("Gateway API URL"),
+        "http://127.0.0.1:8080",
+      );
+      await user.click(screen.getByRole("button", { name: "Connect Gateway" }));
+
+      expect(await screen.findByText("Live HTTP Gateway incident")).toBeInTheDocument();
+      expect(screen.getByText("Gateway Node")).toBeInTheDocument();
+      expect(screen.queryByText("Medical emergency")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Use Demo Data" }));
+      expect(await screen.findByText("Medical emergency")).toBeInTheDocument();
+      expect(screen.getByText("Demo mode · Not connected")).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

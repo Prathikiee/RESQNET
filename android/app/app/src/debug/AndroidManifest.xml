@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug-only cleartext HTTP allowance for local LAN Gateway / Dashboard testing.
+         Main/Release manifest remains HTTPS-only by default. -->
+    <application android:usesCleartextTraffic="true" />
+</manifest>

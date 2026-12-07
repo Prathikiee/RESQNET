@@ -174,8 +174,7 @@ internal class AndroidBleGattServerController(
                 addCharacteristic(
                     BluetoothGattCharacteristic(
                         incomingCharacteristicUuid,
-                        BluetoothGattCharacteristic.PROPERTY_WRITE or
-                            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                        BluetoothGattCharacteristic.PROPERTY_WRITE,
                         BluetoothGattCharacteristic.PERMISSION_WRITE,
                     ),
                 )
@@ -340,6 +339,21 @@ class BleGattIncomingReceiver internal constructor(
         activeSession?.ephemeralSessionsByAddress?.size ?: 0
     }
 
+    fun checkStartReadiness(sdkInt: Int = Build.VERSION.SDK_INT): StartResult? {
+        val status = adapterManager.getStatus(
+            capabilities = setOf(BlePermissionManager.Capability.CONNECT),
+            sdkInt = sdkInt,
+        )
+        return when (status.state) {
+            BleAdapterManager.State.UNSUPPORTED -> StartResult.Unsupported
+            BleAdapterManager.State.PERMISSION_REQUIRED -> StartResult.PermissionRequired(
+                status.missingPermissions,
+            )
+            BleAdapterManager.State.BLUETOOTH_DISABLED -> StartResult.BluetoothDisabled
+            BleAdapterManager.State.READY -> null
+        }
+    }
+
     fun start(
         listener: Listener,
         sdkInt: Int = Build.VERSION.SDK_INT,
@@ -348,18 +362,7 @@ class BleGattIncomingReceiver internal constructor(
             return@synchronized StartResult.AlreadyRunning
         }
 
-        val status = adapterManager.getStatus(
-            capabilities = setOf(BlePermissionManager.Capability.CONNECT),
-            sdkInt = sdkInt,
-        )
-        when (status.state) {
-            BleAdapterManager.State.UNSUPPORTED -> return@synchronized StartResult.Unsupported
-            BleAdapterManager.State.PERMISSION_REQUIRED -> return@synchronized StartResult.PermissionRequired(
-                status.missingPermissions,
-            )
-            BleAdapterManager.State.BLUETOOTH_DISABLED -> return@synchronized StartResult.BluetoothDisabled
-            BleAdapterManager.State.READY -> Unit
-        }
+        checkStartReadiness(sdkInt)?.let { return@synchronized it }
 
         lateinit var session: ServerSession
         val callback = object : BleGattServerController.Callback {

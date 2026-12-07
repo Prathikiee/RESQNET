@@ -1,42 +1,158 @@
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import "./App.css";
+import { createHttpDashboardDataSource } from "./data/backendSchema";
 import { dashboardDataSource } from "./data/dashboardDataSource";
 import type {
   AlertPriority,
   DashboardData,
 } from "./types/dashboard";
 
+const LIVE_POLL_INTERVAL_MS = 5_000;
+
+function readInitialGatewayQueryParam(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const param = new URLSearchParams(window.location.search).get("gateway");
+  return param && param.trim().length > 0 ? param.trim() : null;
+}
+
+function projectCoordinatesToPlot(
+  points: Array<{ id: string; label: string; latitude: number; longitude: number }>,
+): Array<{ id: string; label: string; x: number; y: number }> {
+  if (points.length === 0) return [];
+  const lats = points.map((p) => p.latitude);
+  const lons = points.map((p) => p.longitude);
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const minLon = Math.min(...lons);
+  const maxLon = Math.max(...lons);
+  const latSpan = maxLat - minLat;
+  const lonSpan = maxLon - minLon;
+  return points.map((p) => ({
+    id: p.id,
+    label: p.label,
+    x: lonSpan === 0 ? 180 : 28 + ((p.longitude - minLon) / lonSpan) * 304,
+    y: latSpan === 0 ? 90 : 152 - ((p.latitude - minLat) / latSpan) * 124,
+  }));
+}
+
 function App() {
+  const [runtimeGatewayUrl, setRuntimeGatewayUrl] = useState<string | null>(
+    readInitialGatewayQueryParam,
+  );
+  const [gatewayUrlInput, setGatewayUrlInput] = useState<string>(
+    () => readInitialGatewayQueryParam() ?? "",
+  );
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [alerts, setAlerts] = useState<DashboardData["alerts"]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<AlertPriority | "All">("All");
   const [dismissedAlertMessage, setDismissedAlertMessage] = useState("");
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const triggerLoad = useCallback(async () => {
+    const activeSource = runtimeGatewayUrl
+      ? createHttpDashboardDataSource(runtimeGatewayUrl)
+      : dashboardDataSource;
+    const data = await activeSource.getDashboardData();
+    setDashboardData(data);
+    setAlerts(data.alerts);
+    setLoadError(null);
+  }, [runtimeGatewayUrl]);
 
   useEffect(() => {
     let cancelled = false;
 
-    dashboardDataSource.getDashboardData().then(
-      (data) => {
+    const runFetch = async () => {
+      try {
+        const activeSource = runtimeGatewayUrl
+          ? createHttpDashboardDataSource(runtimeGatewayUrl)
+          : dashboardDataSource;
+        const data = await activeSource.getDashboardData();
         if (!cancelled) {
           setDashboardData(data);
           setAlerts(data.alerts);
+          setLoadError(null);
         }
-      },
-      (error: unknown) => {
+      } catch (error: unknown) {
         if (!cancelled) {
+          setDashboardData(null);
+          setAlerts([]);
           setLoadError(
             error instanceof Error ? error.message : "Unable to load dashboard data.",
           );
         }
-      },
-    );
+      }
+    };
+
+    void runFetch();
+
+    if (!runtimeGatewayUrl) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timerId = window.setInterval(() => {
+      void runFetch();
+    }, LIVE_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      window.clearInterval(timerId);
     };
-  }, []);
+  }, [runtimeGatewayUrl, refreshTick]);
+
+  function handleConnectGateway(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = gatewayUrlInput.trim();
+    if (!trimmed) {
+      setLoadError("Enter a valid http:// or https:// RESQNET Gateway URL.");
+      return;
+    }
+    try {
+      createHttpDashboardDataSource(trimmed);
+    } catch (error: unknown) {
+      setDashboardData(null);
+      setAlerts([]);
+      setLoadError(
+        error instanceof Error ? error.message : "Configured RESQNET API base URL is invalid.",
+      );
+      return;
+    }
+    setDashboardData(null);
+    setAlerts([]);
+    setLoadError(null);
+    setRuntimeGatewayUrl(trimmed);
+    setRefreshTick((t) => t + 1);
+  }
+
+  function handleDisconnectToDemo() {
+    setDashboardData(null);
+    setAlerts([]);
+    setLoadError(null);
+    setRuntimeGatewayUrl(null);
+    setRefreshTick((t) => t + 1);
+  }
+
+  const liveLocatedAlerts =
+    dashboardData?.source === "backend"
+      ? alerts.filter(
+          (alert) =>
+            alert.locationDetails?.status === "LOCATION_AVAILABLE" &&
+            typeof alert.locationDetails.latitude === "number" &&
+            typeof alert.locationDetails.longitude === "number",
+        )
+      : [];
+  const plottedCoordinates = projectCoordinatesToPlot(
+    liveLocatedAlerts.map((alert) => ({
+      id: alert.id,
+      label: alert.type,
+      latitude: alert.locationDetails!.latitude!,
+      longitude: alert.locationDetails!.longitude!,
+    })),
+  );
 
   const visibleAlerts =
     filter === "All"
@@ -142,7 +258,10 @@ function App() {
             <small>
               {dashboardData?.source === "demo"
                 ? "Demo mode · Not connected"
-                : "Dashboard data source"}
+                : dashboardData?.source === "backend" &&
+                    dashboardData.gatewayStatus?.connectionState === "Connected"
+                  ? "Live Gateway · Connected"
+                  : "Dashboard data source"}
             </small>
           </div>
         </div>
@@ -154,9 +273,51 @@ function App() {
             <span className="eyebrow">RESQNET / OPERATIONS</span>
             <h2>Emergency Command Center</h2>
           </div>
-          <div className="system-status">
-            <span className="status-dot green" />
-            UI running locally
+          <div className="topbar-controls">
+            <form
+              className="gateway-connect-form"
+              onSubmit={handleConnectGateway}
+            >
+              <label className="visually-hidden" htmlFor="gateway-url-input">
+                Gateway API URL
+              </label>
+              <input
+                id="gateway-url-input"
+                className="gateway-url-input"
+                type="text"
+                inputMode="url"
+                placeholder="http://127.0.0.1:8080"
+                value={gatewayUrlInput}
+                onChange={(event) => setGatewayUrlInput(event.target.value)}
+              />
+              <button className="gateway-control-btn" type="submit">
+                Connect Gateway
+              </button>
+              {runtimeGatewayUrl && (
+                <>
+                  <button
+                    className="gateway-control-btn secondary"
+                    type="button"
+                    onClick={() => void triggerLoad()}
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    className="gateway-control-btn secondary"
+                    type="button"
+                    onClick={handleDisconnectToDemo}
+                  >
+                    Use Demo Data
+                  </button>
+                </>
+              )}
+            </form>
+            <div className="system-status">
+              <span className="status-dot green" />
+              {runtimeGatewayUrl
+                ? `Live Gateway · ${runtimeGatewayUrl}`
+                : "UI running locally"}
+            </div>
           </div>
         </header>
 
@@ -334,11 +495,46 @@ function App() {
                   <span className="alert-marker" aria-hidden="true">!</span>
                   <div className="alert-details">
                     <strong>{alert.type}</strong>
+                    {alert.description && (
+                      <p className="alert-description">{alert.description}</p>
+                    )}
                     <div className="alert-metadata">
                       <span className="alert-id">{alert.id}</span>
                       <span className="alert-location">{alert.location}</span>
+                      {alert.batteryLevelPercent !== undefined && (
+                        <span className="alert-battery">
+                          Battery {alert.batteryLevelPercent}%
+                        </span>
+                      )}
                     </div>
                     <span className="alert-time">{alert.time}</span>
+                    {alert.securityMetadata && (
+                      <div
+                        className="security-breakdown"
+                        aria-label={`Security state for ${alert.id}`}
+                      >
+                        {alert.securityMetadata.signatureState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.signatureState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.senderAuthorizationState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.senderAuthorizationState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.payloadState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.payloadState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.replayState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.replayState}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="alert-actions">
                     <span className={`priority ${alert.priority.toLowerCase()}`}>
@@ -349,6 +545,11 @@ function App() {
                         className={`verification ${alert.verificationStatus.toLowerCase()}`}
                       >
                         {alert.verificationStatus}
+                      </span>
+                    )}
+                    {alert.deliveryState && (
+                      <span className="delivery-badge">
+                        {alert.deliveryState}
                       </span>
                     )}
                     {dashboardData?.source === "demo" && (
@@ -396,15 +597,50 @@ function App() {
                 <h3 id="map-title">Incident map</h3>
               </div>
             </div>
-            <div className="map-placeholder">
-              <span className="map-cross" aria-hidden="true">⌖</span>
-              <strong>Map integration pending</strong>
-              <p>
-                This map area is a placeholder. Real incident locations are
-                not currently available.
-              </p>
-              <span className="map-caption">NO LIVE LOCATIONS</span>
-            </div>
+            {liveLocatedAlerts.length > 0 ? (
+              <div className="live-map-container">
+                <svg
+                  className="live-coordinate-svg"
+                  viewBox="0 0 360 180"
+                  role="img"
+                  aria-label="Verified incident coordinates plot"
+                >
+                  <rect width="360" height="180" rx="10" fill="#eef3ee" />
+                  <line x1="0" y1="90" x2="360" y2="90" stroke="#cdd8cf" strokeDasharray="4 4" />
+                  <line x1="180" y1="0" x2="180" y2="180" stroke="#cdd8cf" strokeDasharray="4 4" />
+                  {plottedCoordinates.map((point) => (
+                    <g key={point.id}>
+                      <circle cx={point.x} cy={point.y} r="7" fill="#c9363f" />
+                      <text x={point.x + 11} y={point.y + 4} fontSize="11" fill="#202a24">
+                        {point.id}
+                      </text>
+                    </g>
+                  ))}
+                </svg>
+                <ul className="live-coordinates-list" aria-label="Live incident coordinates">
+                  {liveLocatedAlerts.map((alert) => (
+                    <li key={alert.id}>
+                      <strong>{alert.id}</strong> ({alert.type}):{" "}
+                      {alert.locationDetails!.latitude!.toFixed(4)},{" "}
+                      {alert.locationDetails!.longitude!.toFixed(4)}
+                      {alert.locationDetails!.accuracyMeters !== undefined
+                        ? ` (±${Math.round(alert.locationDetails!.accuracyMeters)}m)`
+                        : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <div className="map-placeholder">
+                <span className="map-cross" aria-hidden="true">⌖</span>
+                <strong>Map integration pending</strong>
+                <p>
+                  This map area is a placeholder. Real incident locations are
+                  not currently available.
+                </p>
+                <span className="map-caption">NO LIVE LOCATIONS</span>
+              </div>
+            )}
           </article>
         </section>
 

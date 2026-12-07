@@ -41,15 +41,26 @@ export interface IncidentSecurityMetadata {
   verifiedAt?: string;
 }
 
+export interface AlertLocationDetails {
+  status: "LOCATION_AVAILABLE" | "LOCATION_UNAVAILABLE";
+  latitude?: number;
+  longitude?: number;
+  accuracyMeters?: number;
+  timestamp?: string;
+}
+
 export interface SosAlert {
   id: string;
   type: string;
+  description?: string;
   location: string;
+  locationDetails?: AlertLocationDetails;
   time: string;
   priority: AlertPriority;
   verificationStatus?: AlertVerificationStatus;
   deliveryState?: DeliveryState;
   securityMetadata?: IncidentSecurityMetadata;
+  batteryLevelPercent?: number;
 }
 
 export interface NetworkNode {
@@ -78,6 +89,7 @@ export interface DashboardData {
   gatewayStatus: GatewayStatus | null;
   securityFeedStatus: SecurityFeedStatus;
   securityEvents: SecurityEvent[];
+  serverTime?: string;
 }
 
 export interface DashboardDataSource {

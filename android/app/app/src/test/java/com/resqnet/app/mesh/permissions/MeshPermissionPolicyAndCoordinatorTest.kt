@@ -289,7 +289,89 @@ class MeshPermissionPolicyAndCoordinatorTest {
         )
     }
 
-    private fun buildCoordinator(): MeshTransportCoordinator {
+    @Test
+    fun reconcilePermissionsDoesNotDuplicateBleStartWhileGattServiceRegistrationPending() {
+        val app = context as Application
+        shadowOf(app).grantPermissions(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_ADVERTISE,
+            Manifest.permission.NEARBY_WIFI_DEVICES,
+        )
+
+        var gattStartCalls = 0
+        var gattStopCalls = 0
+        var advStartCalls = 0
+        var scanStartCalls = 0
+        var gattCallback: BleGattServerController.Callback? = null
+
+        val activeCoordinator = buildCoordinator(
+            gattController = object : BleGattServerController {
+                override fun start(serviceUuid: UUID, incomingCharacteristicUuid: UUID, callback: BleGattServerController.Callback) {
+                    gattStartCalls++
+                    gattCallback = callback
+                }
+
+                override fun sendResponse(device: BluetoothDevice, requestId: Int, status: Int, offset: Int, value: ByteArray?) = Unit
+                override fun stop(callback: BleGattServerController.Callback) {
+                    gattStopCalls++
+                }
+            },
+            advertiseController = object : BleAdvertiseController {
+                override fun start(serviceUuid: UUID, callback: BleAdvertiseController.Callback) {
+                    advStartCalls++
+                    callback.onStarted()
+                }
+
+                override fun stop(callback: BleAdvertiseController.Callback) = Unit
+            },
+            scanController = object : BleScanController {
+                override fun start(serviceUuid: UUID, scanMode: Int, callback: BleScanController.Callback) {
+                    scanStartCalls++
+                }
+
+                override fun stop(callback: BleScanController.Callback) = Unit
+            },
+        )
+        coordinator = activeCoordinator
+
+        val startReport = activeCoordinator.start(sdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
+        assertTrue(startReport.bleReport.allAccepted)
+        assertTrue(startReport.bleReport.awaitingGattServiceRegistration)
+        assertTrue(activeCoordinator.bleHost.isStarting())
+        assertFalse(activeCoordinator.bleHost.isRunning())
+        assertTrue(activeCoordinator.statusSnapshot().bleStarting)
+        assertFalse(activeCoordinator.statusSnapshot().bleRunning)
+        assertEquals(1, gattStartCalls)
+        assertEquals(0, advStartCalls)
+        assertEquals(0, scanStartCalls)
+
+        // Simulate MainActivity.onResume permission reconciliation while GATT registration is still pending
+        val reconcileReport = activeCoordinator.reconcilePermissions(
+            sdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM,
+        )
+        assertEquals(true, reconcileReport?.bleReport?.allAccepted)
+        assertEquals(true, reconcileReport?.bleReport?.awaitingGattServiceRegistration)
+        assertEquals(1, gattStartCalls)
+        assertEquals(0, advStartCalls)
+        assertEquals(0, scanStartCalls)
+        assertEquals(0, gattStopCalls)
+
+        // Complete GATT registration -> advertising and scanning launch strictly after GATT_SUCCESS
+        gattCallback!!.onStarted()
+        assertEquals(1, advStartCalls)
+        assertEquals(1, scanStartCalls)
+        assertFalse(activeCoordinator.bleHost.isStarting())
+        assertTrue(activeCoordinator.bleHost.isRunning())
+        assertTrue(activeCoordinator.statusSnapshot().bleRunning)
+        assertFalse(activeCoordinator.statusSnapshot().bleStarting)
+    }
+
+    private fun buildCoordinator(
+        gattController: BleGattServerController = FakeGattServerController(),
+        advertiseController: BleAdvertiseController = FakeAdvertiseController(),
+        scanController: BleScanController = FakeScanController(),
+    ): MeshTransportCoordinator {
         val store = FailClosedReplayRecordStoreAdapter(RoomReplayRecordStore(database, database.dedupDao()))
         val verificationCoordinator = SecurityVerificationCoordinator(
             signatureVerifier = TinkEd25519SignatureVerifier(),
@@ -306,20 +388,20 @@ class MeshPermissionPolicyAndCoordinatorTest {
             advertiser = BleAdvertiser(
                 serviceUuid = MeshProtocolConfig.BLE_SERVICE_UUID,
                 adapterManager = bleAdapterManager,
-                advertiseController = FakeAdvertiseController(),
+                advertiseController = advertiseController,
             ),
             scanner = BleScanner(
                 context = context,
                 serviceUuid = MeshProtocolConfig.BLE_SERVICE_UUID,
                 adapterManager = bleAdapterManager,
-                scanController = FakeScanController(),
+                scanController = scanController,
             ),
             gattIncomingReceiver = BleGattIncomingReceiver(
                 serviceUuid = MeshProtocolConfig.BLE_SERVICE_UUID,
                 incomingCharacteristicUuid = MeshProtocolConfig.BLE_INCOMING_CHARACTERISTIC_UUID,
                 ingressBridge = bridge,
                 adapterManager = bleAdapterManager,
-                gattController = FakeGattServerController(),
+                gattController = gattController,
                 coroutineScope = scope,
             ),
             coroutineScope = scope,

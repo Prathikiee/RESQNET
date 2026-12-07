@@ -132,7 +132,6 @@ internal class AndroidBleGattClientController(
         }
     }
 
-    @Suppress("DEPRECATION")
     override suspend fun openSession(
         device: BluetoothDevice,
         serviceUuid: UUID,
@@ -141,6 +140,44 @@ internal class AndroidBleGattClientController(
         defaultMtu: Int,
         connectTimeoutMillis: Long,
     ): BleGattClientSession? {
+        for (attempt in 0 until MAX_CONNECT_ATTEMPTS) {
+            when (
+                val outcome = openSingleSessionAttempt(
+                    device = device,
+                    serviceUuid = serviceUuid,
+                    characteristicUuid = characteristicUuid,
+                    requestedMtu = requestedMtu,
+                    defaultMtu = defaultMtu,
+                    connectTimeoutMillis = connectTimeoutMillis,
+                )
+            ) {
+                is SessionOpenAttemptResult.Opened -> return outcome.session
+                SessionOpenAttemptResult.SecurityDenied -> return null
+                SessionOpenAttemptResult.TransientFailure -> {
+                    if (attempt + 1 < MAX_CONNECT_ATTEMPTS) {
+                        delay(CONNECT_RETRY_DELAY_MILLIS)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private sealed interface SessionOpenAttemptResult {
+        data class Opened(val session: BleGattClientSession) : SessionOpenAttemptResult
+        object SecurityDenied : SessionOpenAttemptResult
+        object TransientFailure : SessionOpenAttemptResult
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun openSingleSessionAttempt(
+        device: BluetoothDevice,
+        serviceUuid: UUID,
+        characteristicUuid: UUID,
+        requestedMtu: Int,
+        defaultMtu: Int,
+        connectTimeoutMillis: Long,
+    ): SessionOpenAttemptResult {
         val lock = Any()
         val closed = AtomicBoolean(false)
         val connectedDeferred = CompletableDeferred<Boolean>()
@@ -227,11 +264,8 @@ internal class AndroidBleGattClientController(
         val openedGatt = try {
             device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
         } catch (_: SecurityException) {
-            null
-        }
-        if (openedGatt == null) {
-            return null
-        }
+            return SessionOpenAttemptResult.SecurityDenied
+        } ?: return SessionOpenAttemptResult.TransientFailure
 
         synchronized(lock) {
             gattRef = openedGatt
@@ -243,14 +277,15 @@ internal class AndroidBleGattClientController(
             } ?: false
             if (!connected || closed.get()) {
                 cleanupGatt()
-                return null
+                return SessionOpenAttemptResult.TransientFailure
             }
 
             val negotiatedMtu = if (requestedMtu > defaultMtu) {
                 val mtuStarted = try {
                     openedGatt.requestMtu(requestedMtu)
                 } catch (_: SecurityException) {
-                    false
+                    cleanupGatt()
+                    return SessionOpenAttemptResult.SecurityDenied
                 }
                 if (mtuStarted) {
                     withTimeoutOrNull(MTU_NEGOTIATION_TIMEOUT_MILLIS) {
@@ -265,17 +300,18 @@ internal class AndroidBleGattClientController(
 
             if (closed.get()) {
                 cleanupGatt()
-                return null
+                return SessionOpenAttemptResult.TransientFailure
             }
 
             val discoveryStarted = try {
                 openedGatt.discoverServices()
             } catch (_: SecurityException) {
-                false
+                cleanupGatt()
+                return SessionOpenAttemptResult.SecurityDenied
             }
             if (!discoveryStarted) {
                 cleanupGatt()
-                return null
+                return SessionOpenAttemptResult.TransientFailure
             }
 
             val characteristic = withTimeoutOrNull(connectTimeoutMillis) {
@@ -283,10 +319,10 @@ internal class AndroidBleGattClientController(
             }
             if (characteristic == null || closed.get()) {
                 cleanupGatt()
-                return null
+                return SessionOpenAttemptResult.TransientFailure
             }
 
-            return object : BleGattClientSession {
+            val session = object : BleGattClientSession {
                 override val negotiatedMtu: Int = negotiatedMtu
 
                 override suspend fun sendFrames(
@@ -386,6 +422,7 @@ internal class AndroidBleGattClientController(
                     cleanupGatt()
                 }
             }
+            return SessionOpenAttemptResult.Opened(session)
         } catch (cancelled: CancellationException) {
             closed.set(true)
             cleanupGatt()
@@ -393,7 +430,7 @@ internal class AndroidBleGattClientController(
         } catch (_: Exception) {
             closed.set(true)
             cleanupGatt()
-            return null
+            return SessionOpenAttemptResult.TransientFailure
         }
     }
 
@@ -440,6 +477,8 @@ internal class AndroidBleGattClientController(
         const val GATT_BUSY_STATUS: Int = 132
         const val MTU_NEGOTIATION_TIMEOUT_MILLIS: Long = 2_500L
         const val RETRY_BACKOFF_MILLIS: Long = 25L
+        const val MAX_CONNECT_ATTEMPTS: Int = 2
+        const val CONNECT_RETRY_DELAY_MILLIS: Long = 150L
     }
 }
 
@@ -536,6 +575,8 @@ class BleGattOutgoingSender internal constructor(
         maxBatchCount: Int = DEFAULT_MAX_BATCH_COUNT,
         reachedGateway: Boolean = false,
         sdkInt: Int = Build.VERSION.SDK_INT,
+        onBeforeSessionOpen: (() -> Unit)? = null,
+        onAfterSessionClose: (() -> Unit)? = null,
     ): OutboundMeshTransferResult {
         require(maxBatchCount > 0) { "maxBatchCount must be > 0" }
         if (!transferMutex.tryLock()) {
@@ -546,6 +587,7 @@ class BleGattOutgoingSender internal constructor(
             activeJob = callerJob
         }
 
+        var sessionHookOpened = false
         try {
             val status = adapterManager.getStatus(
                 capabilities = setOf(BlePermissionManager.Capability.CONNECT),
@@ -570,10 +612,11 @@ class BleGattOutgoingSender internal constructor(
                 )
             }
 
-            val requestedMtu = minOf(
-                MeshProtocolConfig.BLE_DEFAULT_REQUESTED_MTU,
-                maxWriteChunkBytes + TransportFrameChunker.DEFAULT_ATT_HEADER_BYTES,
-            ).coerceAtLeast(MeshProtocolConfig.BLE_MIN_ATT_MTU)
+            val requestedMtu = MeshProtocolConfig.BLE_DEFAULT_REQUESTED_MTU
+                .coerceAtLeast(MeshProtocolConfig.BLE_MIN_ATT_MTU)
+
+            onBeforeSessionOpen?.invoke()
+            sessionHookOpened = true
 
             val session = clientController.openSession(
                 device = peer.bluetoothDevice,
@@ -701,6 +744,12 @@ class BleGattOutgoingSender internal constructor(
                 activeSession = null
                 if (activeJob === callerJob) {
                     activeJob = null
+                }
+            }
+            if (sessionHookOpened) {
+                try {
+                    onAfterSessionClose?.invoke()
+                } catch (_: Exception) {
                 }
             }
             transferMutex.unlock()

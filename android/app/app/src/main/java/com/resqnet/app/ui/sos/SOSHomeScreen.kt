@@ -51,6 +51,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.resqnet.app.domain.sos.LocationPermissionStatus
+import com.resqnet.app.ui.gateway.GatewayAndTrustCard
+import com.resqnet.app.ui.gateway.GatewayUiState
 import com.resqnet.app.ui.mesh.MeshPermissionUiState
 import com.resqnet.app.ui.mesh.MeshStatusAndPermissionsCard
 import com.resqnet.app.ui.sos.components.EmergencyCard
@@ -73,6 +75,12 @@ fun SOSHomeScreen(
     onToggleWifiDirectTransport: ((Boolean) -> Unit)? = null,
     onRequestMeshPermissions: (() -> Unit)? = null,
     onOpenMeshSettings: (() -> Unit)? = null,
+    gatewayUiState: GatewayUiState? = null,
+    onEnableLocalDemoTrust: (() -> Unit)? = null,
+    onClearLocalDemoTrust: (() -> Unit)? = null,
+    onToggleLocalGatewayServer: ((Boolean) -> Unit)? = null,
+    onSaveRemoteGatewayUrl: ((String) -> Unit)? = null,
+    onFlushGatewayNow: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
@@ -342,6 +350,19 @@ fun SOSHomeScreen(
                     onToggleWifiDirect = { enabled -> onToggleWifiDirectTransport?.invoke(enabled) },
                     onRequestPermissions = { onRequestMeshPermissions?.invoke() },
                     onOpenAppSettings = { onOpenMeshSettings?.invoke() },
+                )
+            }
+
+            if (gatewayUiState != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+
+                GatewayAndTrustCard(
+                    state = gatewayUiState,
+                    onEnableLocalDemoTrust = { onEnableLocalDemoTrust?.invoke() },
+                    onClearLocalDemoTrust = { onClearLocalDemoTrust?.invoke() },
+                    onToggleLocalGatewayServer = { enabled -> onToggleLocalGatewayServer?.invoke(enabled) },
+                    onSaveRemoteGatewayUrl = { url -> onSaveRemoteGatewayUrl?.invoke(url) },
+                    onFlushGatewayNow = { onFlushGatewayNow?.invoke() },
                 )
             }
 

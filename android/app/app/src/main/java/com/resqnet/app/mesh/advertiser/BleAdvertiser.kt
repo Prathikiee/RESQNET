@@ -7,6 +7,7 @@ import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
+import android.os.Build
 import android.os.ParcelUuid
 import com.resqnet.app.mesh.adapter.BleAdapterManager
 import com.resqnet.app.mesh.permissions.BlePermissionManager
@@ -237,35 +238,37 @@ class BleAdvertiser internal constructor(
             state == State.STARTING
         }
 
-    fun start(listener: Listener): StartResult =
+    fun checkStartReadiness(sdkInt: Int = Build.VERSION.SDK_INT): StartResult? {
+        val status = adapterManager.getStatus(
+            capabilities = setOf(BlePermissionManager.Capability.ADVERTISE),
+            sdkInt = sdkInt,
+        )
+
+        when (status.state) {
+            BleAdapterManager.State.UNSUPPORTED -> return StartResult.Unsupported
+            BleAdapterManager.State.PERMISSION_REQUIRED ->
+                return StartResult.PermissionRequired(status.missingPermissions)
+            BleAdapterManager.State.BLUETOOTH_DISABLED -> return StartResult.BluetoothDisabled
+            BleAdapterManager.State.READY -> Unit
+        }
+
+        if (!adapterManager.isAdvertisingSupported()) {
+            return StartResult.AdvertiserUnavailable
+        }
+        return null
+    }
+
+    fun start(
+        listener: Listener,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): StartResult =
         synchronized(operationLock) {
 
             if (synchronized(lock) { state != State.STOPPED }) {
                 return@synchronized StartResult.AlreadyAdvertising
             }
 
-            val status = adapterManager.getStatus(
-                setOf(BlePermissionManager.Capability.ADVERTISE)
-            )
-
-            when (status.state) {
-                BleAdapterManager.State.UNSUPPORTED ->
-                    return@synchronized StartResult.Unsupported
-
-                BleAdapterManager.State.PERMISSION_REQUIRED ->
-                    return@synchronized StartResult.PermissionRequired(
-                        status.missingPermissions
-                    )
-
-                BleAdapterManager.State.BLUETOOTH_DISABLED ->
-                    return@synchronized StartResult.BluetoothDisabled
-
-                BleAdapterManager.State.READY -> Unit
-            }
-
-            if (!adapterManager.isAdvertisingSupported()) {
-                return@synchronized StartResult.AdvertiserUnavailable
-            }
+            checkStartReadiness(sdkInt)?.let { return@synchronized it }
 
             lateinit var session: AdvertisementSession
 
