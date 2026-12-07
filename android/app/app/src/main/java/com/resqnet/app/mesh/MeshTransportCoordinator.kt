@@ -77,7 +77,7 @@ class MeshTransportCoordinator(
     private val lock = Any()
     private var activeListener: Listener? = null
     private var isSessionActive: Boolean = false
-    private var activeBleScanMode: Int = ScanSettings.SCAN_MODE_LOW_POWER
+    private var activeBleScanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY
     private var activeSdkInt: Int = Build.VERSION.SDK_INT
     private var desiredEnabledTransports: EnabledTransports = EnabledTransports()
 
@@ -91,7 +91,7 @@ class MeshTransportCoordinator(
 
     fun start(
         listener: Listener? = null,
-        bleScanMode: Int = ScanSettings.SCAN_MODE_LOW_POWER,
+        bleScanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY,
         sdkInt: Int = Build.VERSION.SDK_INT,
         enabledTransports: EnabledTransports? = null,
         isPermissionGranted: ((String) -> Boolean)? = null,

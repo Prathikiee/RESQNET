@@ -1,6 +1,7 @@
 
 package com.resqnet.app.mesh.scanner
 
+import android.util.Log
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
@@ -289,6 +290,7 @@ class BleScanner internal constructor(
                 rssi: Int,
                 timestampNanos: Long,
             ) {
+                Log.i("RESQNET_BLE", "PEER_FOUND rssi=$rssi")
                 processResult(
                     sessionId = session.id,
                     device = device,
@@ -298,6 +300,7 @@ class BleScanner internal constructor(
             }
 
             override fun onScanFailed(errorCode: Int) {
+                Log.e("RESQNET_BLE", "SCAN_FAILED code=$errorCode")
                 handleScanFailure(session.id, errorCode)
             }
         }
@@ -319,6 +322,8 @@ class BleScanner internal constructor(
                 scanMode = scanMode,
                 callback = callback,
             )
+
+            Log.i("RESQNET_BLE", "SCAN_STARTED uuid=$serviceUuid")
 
             StartResult.Started
 
