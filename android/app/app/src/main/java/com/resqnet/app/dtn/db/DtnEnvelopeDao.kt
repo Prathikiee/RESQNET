@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface DtnEnvelopeDao {
@@ -12,6 +13,12 @@ interface DtnEnvelopeDao {
 
     @Query("SELECT * FROM dtn_envelopes WHERE message_id = :messageId")
     suspend fun getEnvelopeById(messageId: String): DtnEnvelopeEntity?
+
+    @Query("SELECT * FROM dtn_envelopes ORDER BY created_at_local DESC")
+    fun observeAllEnvelopes(): Flow<List<DtnEnvelopeEntity>>
+
+    @Query("SELECT * FROM dtn_envelopes ORDER BY created_at_local DESC")
+    suspend fun getAllEnvelopes(): List<DtnEnvelopeEntity>
 
     @Query(
         "SELECT * FROM dtn_envelopes " +

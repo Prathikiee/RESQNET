@@ -1,21 +1,36 @@
 
 import { useCallback, useEffect, useState } from "react";
 import "./App.css";
-import { createHttpDashboardDataSource } from "./data/backendSchema";
+import {
+  createHttpDashboardDataSource,
+  normalizeValidatedGatewayUrl,
+  readConfiguredEnvApiBaseUrl,
+  readConfiguredPollIntervalMs,
+  readStoredGatewayUrl,
+  writeStoredGatewayUrl,
+} from "./data/backendSchema";
 import { dashboardDataSource } from "./data/dashboardDataSource";
 import type {
   AlertPriority,
   DashboardData,
 } from "./types/dashboard";
 
-const LIVE_POLL_INTERVAL_MS = 5_000;
-
-function readInitialGatewayQueryParam(): string | null {
-  if (typeof window === "undefined") {
-    return null;
+function readInitialGatewayUrl(): string | null {
+  if (typeof window !== "undefined") {
+    const param = new URLSearchParams(window.location.search).get("gateway");
+    if (param && param.trim().length > 0) {
+      try {
+        return normalizeValidatedGatewayUrl(param);
+      } catch {
+        return param.trim();
+      }
+    }
+    const stored = readStoredGatewayUrl();
+    if (stored) {
+      return stored;
+    }
   }
-  const param = new URLSearchParams(window.location.search).get("gateway");
-  return param && param.trim().length > 0 ? param.trim() : null;
+  return readConfiguredEnvApiBaseUrl();
 }
 
 function projectCoordinatesToPlot(
@@ -40,27 +55,35 @@ function projectCoordinatesToPlot(
 
 function App() {
   const [runtimeGatewayUrl, setRuntimeGatewayUrl] = useState<string | null>(
-    readInitialGatewayQueryParam,
+    readInitialGatewayUrl,
   );
   const [gatewayUrlInput, setGatewayUrlInput] = useState<string>(
-    () => readInitialGatewayQueryParam() ?? "",
+    () => readInitialGatewayUrl() ?? "",
   );
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [alerts, setAlerts] = useState<DashboardData["alerts"]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<AlertPriority | "All">("All");
   const [dismissedAlertMessage, setDismissedAlertMessage] = useState("");
+  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+  const [ackFeedback, setAckFeedback] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
+  const resolveActiveSource = useCallback(
+    () =>
+      runtimeGatewayUrl
+        ? createHttpDashboardDataSource(runtimeGatewayUrl)
+        : dashboardDataSource,
+    [runtimeGatewayUrl],
+  );
+
   const triggerLoad = useCallback(async () => {
-    const activeSource = runtimeGatewayUrl
-      ? createHttpDashboardDataSource(runtimeGatewayUrl)
-      : dashboardDataSource;
+    const activeSource = resolveActiveSource();
     const data = await activeSource.getDashboardData();
     setDashboardData(data);
     setAlerts(data.alerts);
     setLoadError(null);
-  }, [runtimeGatewayUrl]);
+  }, [resolveActiveSource]);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,14 +112,17 @@ function App() {
 
     void runFetch();
 
-    if (!runtimeGatewayUrl) {
+    const envApiConfigured = Boolean(readConfiguredEnvApiBaseUrl());
+    const shouldPoll = Boolean(runtimeGatewayUrl) || envApiConfigured;
+    if (!shouldPoll) {
       return () => {
         cancelled = true;
       };
     }
+    const pollIntervalMs = readConfiguredPollIntervalMs();
     const timerId = window.setInterval(() => {
       void runFetch();
-    }, LIVE_POLL_INTERVAL_MS);
+    }, pollIntervalMs);
 
     return () => {
       cancelled = true;
@@ -111,8 +137,10 @@ function App() {
       setLoadError("Enter a valid http:// or https:// RESQNET Gateway URL.");
       return;
     }
+    let normalized = trimmed;
     try {
       createHttpDashboardDataSource(trimmed);
+      normalized = normalizeValidatedGatewayUrl(trimmed) ?? trimmed;
     } catch (error: unknown) {
       setDashboardData(null);
       setAlerts([]);
@@ -121,19 +149,47 @@ function App() {
       );
       return;
     }
+    writeStoredGatewayUrl(normalized);
     setDashboardData(null);
     setAlerts([]);
     setLoadError(null);
-    setRuntimeGatewayUrl(trimmed);
+    setRuntimeGatewayUrl(normalized);
+    setGatewayUrlInput(normalized);
     setRefreshTick((t) => t + 1);
   }
 
   function handleDisconnectToDemo() {
+    writeStoredGatewayUrl(null);
+    const defaultEnvUrl = readConfiguredEnvApiBaseUrl();
     setDashboardData(null);
     setAlerts([]);
     setLoadError(null);
-    setRuntimeGatewayUrl(null);
+    setRuntimeGatewayUrl(defaultEnvUrl);
+    setGatewayUrlInput(defaultEnvUrl ?? "");
     setRefreshTick((t) => t + 1);
+  }
+
+  async function handleAcknowledgeLiveAlert(id: string) {
+    const activeSource = resolveActiveSource();
+    if (!activeSource.acknowledgeAlert) {
+      setAckFeedback("Connected data source does not support incident acknowledgement.");
+      return;
+    }
+    setAcknowledgingId(id);
+    setAckFeedback(null);
+    try {
+      const ack = await activeSource.acknowledgeAlert(id);
+      setAckFeedback(
+        `Acknowledged ${ack.messageId} (${ack.acknowledgementId}) at ${ack.acknowledgedAt}.`,
+      );
+      await triggerLoad();
+    } catch (error: unknown) {
+      setAckFeedback(
+        error instanceof Error ? error.message : "Failed to acknowledge SOS incident.",
+      );
+    } finally {
+      setAcknowledgingId(null);
+    }
   }
 
   const liveLocatedAlerts =
@@ -315,8 +371,12 @@ function App() {
             <div className="system-status">
               <span className="status-dot green" />
               {runtimeGatewayUrl
-                ? `Live Gateway · ${runtimeGatewayUrl}`
-                : "UI running locally"}
+                ? `Live Gateway · ${runtimeGatewayUrl}${
+                    dashboardData?.serverTime ? ` · Synced ${dashboardData.serverTime}` : ""
+                  }`
+                : dashboardData?.source === "backend" && dashboardData.serverTime
+                  ? `Live Backend · Synced ${dashboardData.serverTime}`
+                  : "UI running locally"}
             </div>
           </div>
         </header>
@@ -398,6 +458,20 @@ function App() {
                 Node records supplied by the RESQNET data source.
               </p>
             </div>
+            {(dashboardData?.dtnTelemetry || dashboardData?.trustSummary) && (
+              <div className="telemetry-badges" aria-label="DTN Queue & Trust Summary">
+                {dashboardData.dtnTelemetry && (
+                  <span className="security-chip">
+                    DTN Queue: Pending {dashboardData.dtnTelemetry.queuedOffline + dashboardData.dtnTelemetry.transmitting} · Forwarded {dashboardData.dtnTelemetry.forwardedToPeer} · Delivered {dashboardData.dtnTelemetry.deliveredToGateway} · Expired/Failed {dashboardData.dtnTelemetry.expired + dashboardData.dtnTelemetry.failed}
+                  </span>
+                )}
+                {dashboardData.trustSummary && (
+                  <span className="security-chip">
+                    Trust: {dashboardData.trustSummary.mode} · Decrypt Ready: {dashboardData.trustSummary.localGatewayDecryptionReady ? "Yes" : "No"}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {dashboardData ? (
@@ -411,6 +485,14 @@ function App() {
                         <span className="node-field-label">Node ID</span>
                         <span className="node-field-value">{node.id}</span>
                       </div>
+                      {node.transport && (
+                        <div className="node-id">
+                          <span className="node-field-label">Transport</span>
+                          <span className="node-field-value">
+                            {node.transport}{node.rssiDbm !== undefined ? ` (${node.rssiDbm} dBm)` : ""}
+                          </span>
+                        </div>
+                      )}
                       <div className="node-status-row">
                         <span className="node-field-label">Status</span>
                         <span
@@ -552,6 +634,24 @@ function App() {
                         {alert.deliveryState}
                       </span>
                     )}
+                    {dashboardData?.source === "backend" && alert.acknowledgedAt && (
+                      <span className="ack-badge">
+                        Acknowledged · {alert.acknowledgedBy ?? "Dispatcher"}
+                      </span>
+                    )}
+                    {dashboardData?.source === "backend" &&
+                      !alert.acknowledgedAt &&
+                      (runtimeGatewayUrl || dashboardDataSource.acknowledgeAlert) && (
+                        <button
+                          className="acknowledge-button live-ack-button"
+                          type="button"
+                          disabled={acknowledgingId === alert.id}
+                          aria-label={`Acknowledge SOS alert ${alert.id}`}
+                          onClick={() => void handleAcknowledgeLiveAlert(alert.id)}
+                        >
+                          {acknowledgingId === alert.id ? "Acknowledging…" : "Acknowledge SOS"}
+                        </button>
+                      )}
                     {dashboardData?.source === "demo" && (
                       <button
                         className="acknowledge-button"
@@ -577,6 +677,11 @@ function App() {
             <p className="visually-hidden" role="status" aria-atomic="true">
               {dismissedAlertMessage}
             </p>
+            {ackFeedback && (
+              <p className="ack-feedback" role="status" aria-live="polite">
+                {ackFeedback}
+              </p>
+            )}
 
             {dashboardData?.source === "demo" && (
               <p className="demo-notice">
@@ -667,7 +772,25 @@ function App() {
             <ul className="security-event-list">
               {dashboardData.securityEvents.map((event) => (
                 <li key={event.id}>
-                  <strong>{event.description}</strong>
+                  <div>
+                    <strong>{event.description}</strong>
+                    {(event.severity || event.eventType || event.reasonCode || event.messageId) && (
+                      <div className="security-breakdown">
+                        {event.severity && (
+                          <span className="security-chip">{event.severity}</span>
+                        )}
+                        {event.eventType && (
+                          <span className="security-chip">{event.eventType}</span>
+                        )}
+                        {event.reasonCode && (
+                          <span className="security-chip">{event.reasonCode}</span>
+                        )}
+                        {event.messageId && (
+                          <span className="security-chip">msg:{event.messageId}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <time>{event.time}</time>
                 </li>
               ))}

@@ -3,10 +3,13 @@ package com.resqnet.app.dtn.queue
 import androidx.room.withTransaction
 import com.resqnet.app.dtn.db.DtnDatabase
 import com.resqnet.app.dtn.db.DtnDedupEntity
+import com.resqnet.app.dtn.db.DtnEnvelopeEntity
 import com.resqnet.app.dtn.model.DtnDeliveryState
 import com.resqnet.app.dtn.model.DtnEnvelope
 import com.resqnet.app.dtn.model.DtnPriority
+import com.resqnet.app.gateway.GatewayDtnQueueTelemetry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.random.Random
@@ -296,6 +299,43 @@ class DtnQueueManager(
         val purgedCount = database.envelopeDao().purgeExpiredEnvelopes(nowMillis)
         database.dedupDao().purgeExpiredRecords(nowMillis)
         return purgedCount
+    }
+
+    fun observeEnvelopes(): Flow<List<DtnEnvelopeEntity>> =
+        database.envelopeDao().observeAllEnvelopes()
+
+    suspend fun getAllEnvelopes(): List<DtnEnvelopeEntity> =
+        database.envelopeDao().getAllEnvelopes()
+
+    suspend fun getDeliveryTelemetry(): GatewayDtnQueueTelemetry =
+        computeDeliveryTelemetry(database.envelopeDao().getAllEnvelopes())
+
+    fun computeDeliveryTelemetry(envelopes: List<DtnEnvelopeEntity>): GatewayDtnQueueTelemetry {
+        var queued = 0
+        var transmitting = 0
+        var forwarded = 0
+        var delivered = 0
+        var expired = 0
+        var failed = 0
+        for (entity in envelopes) {
+            when (DtnDeliveryState.fromString(entity.deliveryState)) {
+                DtnDeliveryState.QUEUED_OFFLINE -> queued++
+                DtnDeliveryState.TRANSMITTING -> transmitting++
+                DtnDeliveryState.FORWARDED_TO_PEER -> forwarded++
+                DtnDeliveryState.DELIVERED_TO_GATEWAY -> delivered++
+                DtnDeliveryState.EXPIRED -> expired++
+                DtnDeliveryState.FAILED -> failed++
+            }
+        }
+        return GatewayDtnQueueTelemetry(
+            totalEnvelopes = envelopes.size,
+            queuedOfflineCount = queued,
+            transmittingCount = transmitting,
+            forwardedToPeerCount = forwarded,
+            deliveredToGatewayCount = delivered,
+            expiredCount = expired,
+            failedCount = failed,
+        )
     }
 
     suspend fun getQueueStats(): DtnQueueStats {

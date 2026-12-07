@@ -1,6 +1,13 @@
 package com.resqnet.app.gateway
 
+import com.resqnet.app.BuildConfig
 import com.resqnet.app.dtn.model.DtnEnvelope
+import com.resqnet.app.security.failure.AuthenticationFailure
+import com.resqnet.app.security.failure.CryptographicOperationFailure
+import com.resqnet.app.security.failure.KeyManagementFailure
+import com.resqnet.app.security.failure.SecurityFailureCode
+import com.resqnet.app.security.failure.SecurityOutcome
+import com.resqnet.app.security.key.KeyRole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +16,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.MalformedURLException
 import java.net.URL
 import java.util.Base64
@@ -23,6 +31,7 @@ class HttpGatewayClient(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val connectTimeoutMillis: Int = DEFAULT_TIMEOUT_MILLIS,
     private val readTimeoutMillis: Int = DEFAULT_TIMEOUT_MILLIS,
+    private val allowCleartextNonLoopback: Boolean = BuildConfig.DEBUG,
     private val currentTimeMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     suspend fun uploadEnvelope(
@@ -125,23 +134,117 @@ class HttpGatewayClient(
         }
     }
 
-    private fun validateEndpointUrl(rawBaseUrl: String): URL? {
-        val trimmed = rawBaseUrl.trim()
-        if (trimmed.isEmpty()) return null
-        return try {
-            val base = URL(trimmed)
-            val proto = base.protocol.lowercase()
-            if (proto != "http" && proto != "https") return null
-            if (!base.userInfo.isNullOrEmpty()) return null
-            URL(base, INGEST_PATH)
-        } catch (_: MalformedURLException) {
-            null
+    suspend fun fetchSharedDemoKeyBundle(
+        baseUrl: String,
+    ): SecurityOutcome<String> = withContext(ioDispatcher) {
+        if (!BuildConfig.DEBUG) {
+            return@withContext SecurityOutcome.Failure(
+                CryptographicOperationFailure(
+                    code = SecurityFailureCode.UNSUPPORTED_OPERATION,
+                    safeMessage = "Debug demo key bundle fetch is disabled in release builds",
+                ),
+            )
         }
+        val endpointUrl = validateEndpointUrl(baseUrl, LocalGatewayHttpServer.DEMO_GATEWAY_KEY_BUNDLE_PATH)
+            ?: return@withContext SecurityOutcome.Failure(
+                AuthenticationFailure(
+                    code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                    safeMessage = "Gateway URL must use http or https without embedded credentials",
+                ),
+            )
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (endpointUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                doInput = true
+                useCaches = false
+                connectTimeout = connectTimeoutMillis
+                readTimeout = readTimeoutMillis
+                setRequestProperty("Accept", "application/json")
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val bodyText = stream?.use { s ->
+                val buffer = s.readBytes()
+                if (buffer.size > MAX_RESPONSE_BYTES) {
+                    return@withContext SecurityOutcome.Failure(
+                        AuthenticationFailure(
+                            code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                            safeMessage = "Demo key bundle response exceeded size limit",
+                        ),
+                    )
+                }
+                String(buffer, Charsets.UTF_8)
+            } ?: ""
+
+            if (status in 200..299 && bodyText.isNotBlank()) {
+                SecurityOutcome.Success(bodyText)
+            } else {
+                val errJson = runCatching { JSONObject(bodyText) }.getOrNull()
+                val msg = errJson?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: "Gateway did not provide a shared demo key bundle (HTTP $status)"
+                SecurityOutcome.Failure(
+                    AuthenticationFailure(
+                        code = SecurityFailureCode.MALFORMED_CRYPTOGRAPHIC_INPUT,
+                        safeMessage = msg,
+                    ),
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (io: IOException) {
+            SecurityOutcome.Failure(
+                KeyManagementFailure(
+                    code = SecurityFailureCode.KEY_PROTECTION_UNAVAILABLE,
+                    safeMessage = "Gateway network error fetching demo key bundle: ${io.javaClass.simpleName}",
+                    keyRole = KeyRole.ENCRYPTION,
+                ),
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun validateEndpointUrl(rawBaseUrl: String, path: String = INGEST_PATH): URL? {
+        return validateGatewayBaseUrl(
+            rawBaseUrl = rawBaseUrl,
+            path = path,
+            allowCleartextNonLoopback = allowCleartextNonLoopback,
+        )
     }
 
     companion object {
         const val INGEST_PATH: String = "/api/v1/incidents/ingest"
         private const val DEFAULT_TIMEOUT_MILLIS: Int = 10_000
         private const val MAX_RESPONSE_BYTES: Int = 64 * 1024
+
+        fun validateGatewayBaseUrl(
+            rawBaseUrl: String,
+            path: String = "/",
+            allowCleartextNonLoopback: Boolean = BuildConfig.DEBUG,
+        ): URL? {
+            val trimmed = rawBaseUrl.trim()
+            if (trimmed.isEmpty()) return null
+            return try {
+                val base = URL(trimmed)
+                val proto = base.protocol.lowercase()
+                if (proto != "http" && proto != "https") return null
+                if (!base.userInfo.isNullOrEmpty()) return null
+                val host = base.host.trim()
+                if (host.isEmpty()) return null
+                if (proto == "http" && !allowCleartextNonLoopback && !isLoopbackHost(host)) {
+                    return null
+                }
+                URL(base, path)
+            } catch (_: MalformedURLException) {
+                null
+            }
+        }
+
+        private fun isLoopbackHost(host: String): Boolean {
+            val clean = host.removePrefix("[").removeSuffix("]").lowercase()
+            if (clean == "localhost" || clean == "127.0.0.1" || clean == "::1") return true
+            return runCatching { InetAddress.getByName(clean).isLoopbackAddress }.getOrDefault(false)
+        }
     }
 }

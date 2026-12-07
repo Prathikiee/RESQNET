@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Test
@@ -1308,5 +1309,169 @@ class SosViewModelTest {
         assertNull(viewModel.uiState.value.preparedDraft)
         assertEquals(SosDeliveryState.READY, viewModel.uiState.value.deliveryState)
         assertNull(viewModel.uiState.value.submissionResult)
+    }
+
+    @Test
+    fun confirmAndSubmitSos_repeatedCalls_preventDuplicateSubmission() {
+        var submitCalls = 0
+        var nextId = 1
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                submitCalls++
+                return SosSubmissionResult.QueuedOffline(messageId = draft.messageId)
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "confirm-once-${nextId++}" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Medical")
+        viewModel.onEmergencyMessageChanged("Need ambulance")
+        viewModel.onPrepareSos()
+
+        assertTrue(viewModel.confirmAndSubmitSos())
+        assertFalse(viewModel.confirmAndSubmitSos())
+        assertFalse(viewModel.confirmAndSubmitSos())
+
+        assertEquals(1, submitCalls)
+        assertEquals(2, nextId)
+        assertTrue(viewModel.uiState.value.sosConfirmed)
+        assertEquals(SosDeliveryState.QUEUED_OFFLINE, viewModel.uiState.value.deliveryState)
+        assertEquals(
+            SosSubmissionResult.QueuedOffline("confirm-once-1"),
+            viewModel.uiState.value.submissionResult,
+        )
+    }
+
+    @Test
+    fun confirmAndSubmitSos_inFlightOverlappingClicks_submitExactlyOnce() {
+        val dispatcher = QueuedTestDispatcher()
+        val gate = CompletableDeferred<SosSubmissionResult>()
+        var submitCalls = 0
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                submitCalls++
+                return gate.await()
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "inflight-once-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + dispatcher),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Flood")
+        viewModel.onPrepareSos()
+
+        assertTrue(viewModel.confirmAndSubmitSos())
+        // Simulated rapid double-tap or recomposition before first submission completes
+        assertFalse(viewModel.confirmAndSubmitSos())
+        dispatcher.runAll()
+        assertFalse(viewModel.confirmAndSubmitSos())
+        dispatcher.runAll()
+
+        assertEquals(1, submitCalls)
+        assertEquals(SosDeliveryState.PREPARING_SOS, viewModel.uiState.value.deliveryState)
+
+        gate.complete(SosSubmissionResult.QueuedOffline("inflight-once-1"))
+        dispatcher.runAll()
+        assertEquals(SosDeliveryState.QUEUED_OFFLINE, viewModel.uiState.value.deliveryState)
+    }
+
+    @Test
+    fun confirmAndSubmitSos_whenGatewayReturnsNonRetryableFailure_updatesStateAndDoesNotRetry() {
+        var submitCalls = 0
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                submitCalls++
+                return SosSubmissionResult.Failed(
+                    messageId = draft.messageId,
+                    deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+                    isRetryable = false,
+                )
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "nonretry-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = gateway,
+        )
+
+        viewModel.onEmergencySelected("Fire")
+        viewModel.onPrepareSos()
+        assertTrue(viewModel.confirmAndSubmitSos())
+        assertFalse(viewModel.confirmAndSubmitSos())
+
+        assertEquals(1, submitCalls)
+        assertEquals(SosDeliveryState.REJECTED_OR_FAILED, viewModel.uiState.value.deliveryState)
+        assertEquals(
+            SosSubmissionResult.Failed(
+                messageId = "nonretry-1",
+                deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+                isRetryable = false,
+            ),
+            viewModel.uiState.value.submissionResult,
+        )
+    }
+
+    @Test
+    fun confirmAndSubmitSos_populatesBatteryAndAdvancesLiveThroughPeerAndDashboardAck() {
+        var capturedDraft: SosDraft? = null
+        val progressionFlow = MutableStateFlow<SosDeliveryUpdate?>(null)
+        val gateway = object : SosSubmissionGateway {
+            override suspend fun submit(draft: SosDraft): SosSubmissionResult {
+                capturedDraft = draft
+                return SosSubmissionResult.QueuedOffline(draft.messageId)
+            }
+        }
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085400000L },
+                messageIdProvider = { "live-progress-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = gateway,
+            batteryLevelProvider = { 63 },
+            deliveryStatusObserver = { id ->
+                assertEquals("live-progress-1", id)
+                progressionFlow
+            },
+        )
+
+        viewModel.onEmergencySelected("Medical")
+        viewModel.onEmergencyMessageChanged("Live tracking SOS")
+        viewModel.onPrepareSos()
+        assertTrue(viewModel.confirmAndSubmitSos())
+        assertEquals(63, capturedDraft?.batteryLevelPercent)
+        assertEquals(SosDeliveryState.QUEUED_OFFLINE, viewModel.uiState.value.deliveryState)
+
+        progressionFlow.value = SosDeliveryUpdate(SosDeliveryState.TRANSMITTING)
+        assertEquals(SosDeliveryState.TRANSMITTING, viewModel.uiState.value.deliveryState)
+
+        progressionFlow.value = SosDeliveryUpdate(SosDeliveryState.FORWARDED_TO_PEER)
+        assertEquals(SosDeliveryState.FORWARDED_TO_PEER, viewModel.uiState.value.deliveryState)
+
+        val ack = SosGatewayAcknowledgement(acknowledgementId = "ack-live-99", isDuplicate = false)
+        progressionFlow.value = SosDeliveryUpdate(SosDeliveryState.DELIVERED_TO_DASHBOARD, ack)
+        assertEquals(SosDeliveryState.DELIVERED_TO_DASHBOARD, viewModel.uiState.value.deliveryState)
+        assertEquals(
+            SosSubmissionResult.GatewayAcknowledged(
+                messageId = "live-progress-1",
+                deliveryState = SosDeliveryState.DELIVERED_TO_DASHBOARD,
+                acknowledgement = ack,
+            ),
+            viewModel.uiState.value.submissionResult,
+        )
     }
 }

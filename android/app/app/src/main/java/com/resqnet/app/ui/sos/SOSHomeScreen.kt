@@ -330,10 +330,14 @@ fun SOSHomeScreen(
                     selectedEmergency = uiState.selectedEmergency,
                     emergencyMessage = uiState.emergencyMessage,
                     sosConfirmed = uiState.sosConfirmed,
+                    deliveryState = uiState.deliveryState,
+                    submissionResult = uiState.submissionResult,
+                    messageId = uiState.preparedDraft?.messageId,
+                    isGatewayEncryptionProvisioned = gatewayUiState?.trustStatus?.isEncryptionProvisioned,
                     onConfirm = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
-                        viewModel.onConfirmSos()
+                        viewModel.confirmAndSubmitSos()
                     },
                     onCancel = {
                         viewModel.onCancelSos()

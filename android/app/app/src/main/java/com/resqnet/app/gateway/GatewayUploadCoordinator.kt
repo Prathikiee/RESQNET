@@ -25,6 +25,7 @@ class GatewayUploadCoordinator(
     private val dtnTransportBridge: DtnTransportBridge,
     private val httpClient: HttpGatewayClient = HttpGatewayClient(),
     private val localProcessor: LocalGatewayIngestionProcessor? = null,
+    private val onEnvelopeAcknowledged: (suspend (GatewayIngestAck) -> Unit)? = null,
 ) {
     private val uploadMutex = Mutex()
 
@@ -56,6 +57,7 @@ class GatewayUploadCoordinator(
                             messageId = envelope.messageId,
                             reachedGateway = true,
                         )
+                        onEnvelopeAcknowledged?.invoke(result.ack)
                         delivered++
                     }
 
@@ -133,6 +135,7 @@ class GatewayUploadCoordinator(
                             messageId = envelope.messageId,
                             reachedGateway = true,
                         )
+                        onEnvelopeAcknowledged?.invoke(res.ack)
                         delivered++
                     }
 

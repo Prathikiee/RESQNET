@@ -121,6 +121,9 @@ data class GatewayDashboardIncident(
     val security: GatewaySecurityStatus,
     val batteryLevelPercent: Int? = null,
     val recipientKeyId: String? = null,
+    val dispatcherAcknowledgedAtMillis: Long? = null,
+    val dispatcherAcknowledgedBy: String? = null,
+    val dispatcherNote: String? = null,
 ) {
     fun toDashboardAlertJson(): JSONObject = JSONObject().apply {
         put("id", messageId)
@@ -135,6 +138,11 @@ data class GatewayDashboardIncident(
         put("deliveryState", deliveryState.name)
         put("securityMetadata", security.toDashboardJson())
         batteryLevelPercent?.let { put("batteryLevelPercent", it) }
+        dispatcherAcknowledgedAtMillis?.let {
+            put("acknowledgedAt", Instant.ofEpochMilli(it).toString())
+        }
+        dispatcherAcknowledgedBy?.let { put("acknowledgedBy", it) }
+        dispatcherNote?.let { put("acknowledgementNote", it) }
     }
 
     fun toContractItemJson(): JSONObject = JSONObject().apply {
@@ -149,6 +157,11 @@ data class GatewayDashboardIncident(
         put("location", location.toJson())
         put("delivery_state", deliveryState.name)
         put("security", security.toContractJson())
+        dispatcherAcknowledgedAtMillis?.let {
+            put("acknowledged_at", Instant.ofEpochMilli(it).toString())
+        }
+        dispatcherAcknowledgedBy?.let { put("acknowledged_by", it) }
+        dispatcherNote?.let { put("acknowledgement_note", it) }
     }
 }
 
@@ -156,11 +169,62 @@ data class GatewayNetworkNodeRecord(
     val id: String,
     val name: String,
     val status: String,
+    val nodeType: String? = null,
+    val transport: String? = null,
+    val rssiDbm: Int? = null,
+    val lastSeenAtMillis: Long? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
         put("status", status)
+        nodeType?.let { put("nodeType", it) }
+        transport?.let { put("transport", it) }
+        rssiDbm?.let { put("rssiDbm", it) }
+        lastSeenAtMillis?.let { put("lastSeen", Instant.ofEpochMilli(it).toString()) }
+    }
+}
+
+data class GatewayDtnQueueTelemetry(
+    val totalEnvelopes: Int = 0,
+    val queuedOfflineCount: Int = 0,
+    val transmittingCount: Int = 0,
+    val forwardedToPeerCount: Int = 0,
+    val deliveredToGatewayCount: Int = 0,
+    val expiredCount: Int = 0,
+    val failedCount: Int = 0,
+) {
+    val activePendingCount: Int
+        get() = queuedOfflineCount + transmittingCount
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("totalEnvelopes", totalEnvelopes)
+        put("queuedOffline", queuedOfflineCount)
+        put("transmitting", transmittingCount)
+        put("forwardedToPeer", forwardedToPeerCount)
+        put("deliveredToGateway", deliveredToGatewayCount)
+        put("expired", expiredCount)
+        put("failed", failedCount)
+    }
+}
+
+data class GatewayDispatcherAckResponse(
+    val messageId: String,
+    val incidentId: String,
+    val acknowledgementId: String,
+    val acknowledgedAtMillis: Long,
+    val acknowledgedBy: String,
+    val note: String? = null,
+    val duplicate: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("message_id", messageId)
+        put("incident_id", incidentId)
+        put("acknowledgement_id", acknowledgementId)
+        put("acknowledged_at", Instant.ofEpochMilli(acknowledgedAtMillis).toString())
+        put("acknowledged_by", acknowledgedBy)
+        note?.let { put("note", it) }
+        put("duplicate", duplicate)
     }
 }
 
@@ -184,6 +248,11 @@ data class GatewaySecurityEventRecord(
         put("id", eventId)
         put("description", description)
         put("time", Instant.ofEpochMilli(recordedAtMillis).toString())
+        put("eventType", eventType)
+        put("severity", severity)
+        messageId?.let { put("messageId", it) }
+        reasonCode?.let { put("reasonCode", it) }
+        deliveryState?.let { put("deliveryState", it.name) }
     }
 
     fun toContractEventJson(): JSONObject = JSONObject().apply {

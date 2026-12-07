@@ -26,5 +26,6 @@ internet infrastructure.
 
 ## Project status
 
-Initial repository foundation. Individual subsystem implementations
-and integration tests are not yet verified.
+Integrated Android application (DTN + BLE/Wi-Fi Direct mesh + Tink/Keystore security + embedded HTTP Gateway) and React Command Dashboard SPA (`dashboard/`).
+
+See [deployment-and-startup.md](docs/deployment-and-startup.md) for runtime configuration, LAN Gateway startup, dashboard deployment environment variables, and verification commands.

@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  normalizeValidatedGatewayUrl,
+  readConfiguredPollIntervalMs,
+} from "./backendSchema";
+import {
   createHttpDashboardDataSource,
   dashboardDataSource,
   parseBackendDashboardPayload,
+  parseSplitContractOverview,
   resolveConfiguredDashboardDataSource,
 } from "./dashboardDataSource";
 import { demoDashboardData } from "./demoData";
@@ -172,5 +177,178 @@ describe("dashboardDataSource", () => {
         securityEvents: [],
       }),
     ).toThrow("coordinates are out of range");
+  });
+
+  it("parses dtnTelemetry, trustSummary, dispatcher acknowledgement fields, and supports acknowledgeAlert POST", async () => {
+    const parsed = parseBackendDashboardPayload({
+      alerts: [
+        {
+          id: "ack-test-1",
+          incidentId: "inc-ack-test-1",
+          type: "Flood",
+          location: "12.9716, 77.5946",
+          time: "2026-12-07T18:00:00Z",
+          priority: "Critical",
+          deliveryState: "DELIVERED_TO_DASHBOARD",
+          acknowledgedAt: "2026-12-07T18:02:00Z",
+          acknowledgedBy: "ops-1",
+          acknowledgementNote: "Boat team en route",
+          securityMetadata: {
+            signatureState: "SIGNATURE_VERIFIED",
+            senderAuthorizationState: "SENDER_AUTHORIZED",
+            payloadState: "DECRYPTED_SUCCESS",
+            replayState: "CLEAR",
+          },
+        },
+      ],
+      networkNodes: [
+        {
+          id: "ble:peer-A",
+          name: "BLE Peer A (-52 dBm)",
+          status: "Online",
+          nodeType: "DTN_PEER",
+          transport: "BLE",
+          rssiDbm: -52,
+        },
+      ],
+      gatewayStatus: { connectionState: "Connected", detail: "Online" },
+      securityFeedStatus: "connected",
+      securityEvents: [
+        {
+          id: "evt-1",
+          description: "Verified & decrypted SOS",
+          time: "2026-12-07T18:00:01Z",
+          eventType: "SIGNATURE_VERIFIED",
+          severity: "INFO",
+          reasonCode: "OK",
+        },
+      ],
+      dtnTelemetry: {
+        totalEnvelopes: 4,
+        queuedOffline: 1,
+        transmitting: 0,
+        forwardedToPeer: 1,
+        deliveredToGateway: 2,
+        expired: 0,
+        failed: 0,
+      },
+      trustSummary: {
+        mode: "LOCAL_DEMO_GENERATED",
+        activeRecipientKeyId: "demo-local-gw-key-v1",
+        localGatewayDecryptionReady: true,
+      },
+    });
+
+    expect(parsed.alerts[0]?.acknowledgedBy).toBe("ops-1");
+    expect(parsed.alerts[0]?.acknowledgementNote).toBe("Boat team en route");
+    expect(parsed.dtnTelemetry?.deliveredToGateway).toBe(2);
+    expect(parsed.trustSummary?.localGatewayDecryptionReady).toBe(true);
+    expect(parsed.networkNodes[0]?.rssiDbm).toBe(-52);
+
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        message_id: "ack-test-1",
+        incident_id: "inc-ack-test-1",
+        acknowledgement_id: "dack-1234",
+        acknowledged_at: "2026-12-07T18:02:00Z",
+        acknowledged_by: "command-dispatcher",
+        duplicate: false,
+      }),
+    } as Response);
+
+    const ds = createHttpDashboardDataSource("http://127.0.0.1:8080", mockFetch);
+    const ack = await ds.acknowledgeAlert?.("ack-test-1", "Crew dispatched");
+    expect(ack?.acknowledgementId).toBe("dack-1234");
+    expect(mockFetch).toHaveBeenCalledWith(
+      "http://127.0.0.1:8080/api/v1/incidents/ack-test-1/acknowledge",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("maps split Gateway contract endpoints when /api/v1/dashboard returns 404", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/api/v1/dashboard")) {
+        return { ok: false, status: 404 } as Response;
+      }
+      if (url.endsWith("/api/v1/incidents")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [
+              {
+                incident_id: "inc-c1",
+                message_id: "c1",
+                received_at: "2026-12-07T18:00:00Z",
+                category: "Medical",
+                priority: "Critical",
+                description: "Contract incident",
+                location: { status: "LOCATION_UNAVAILABLE" },
+                delivery_state: "DELIVERED_TO_DASHBOARD",
+                security: {
+                  signature_state: "SIGNATURE_VERIFIED",
+                  sender_authorization_state: "SENDER_AUTHORIZED",
+                  payload_state: "DECRYPTED_SUCCESS",
+                  replay_state: "CLEAR",
+                },
+              },
+            ],
+            server_time: "2026-12-07T18:00:01Z",
+          }),
+        } as Response;
+      }
+      if (url.endsWith("/api/v1/gateways/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [
+              {
+                gateway_id: "gw-1",
+                connection_state: "ONLINE",
+                pending_upload_count: 2,
+              },
+            ],
+            server_time: "2026-12-07T18:00:01Z",
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            {
+              event_id: "sec-c1",
+              recorded_at: "2026-12-07T18:00:01Z",
+              event_type: "SIGNATURE_VERIFIED",
+              severity: "INFO",
+              details: "Verified SOS c1",
+            },
+          ],
+        }),
+      } as Response;
+    }) as unknown as typeof fetch;
+
+    const ds = createHttpDashboardDataSource("http://127.0.0.1:8080", fetchMock);
+    const data = await ds.getDashboardData();
+    expect(data.alerts[0]?.id).toBe("c1");
+    expect(data.alerts[0]?.verificationStatus).toBe("Verified");
+    expect(data.gatewayStatus?.connectionState).toBe("Connected");
+    expect(data.securityEvents[0]?.eventType).toBe("SIGNATURE_VERIFIED");
+    expect(parseSplitContractOverview({ items: [] }, { items: [] }, { items: [] }).source).toBe("backend");
+  });
+
+  it("validates runtime URLs, clamps poll intervals, and never falls back to demo data on invalid env URL", async () => {
+    expect(normalizeValidatedGatewayUrl(" http://192.168.1.24:8080/ ")).toBe("http://192.168.1.24:8080");
+    expect(() => normalizeValidatedGatewayUrl("ftp://invalid.example")).toThrow();
+    expect(readConfiguredPollIntervalMs(undefined)).toBe(5000);
+    expect(readConfiguredPollIntervalMs("200")).toBe(1000);
+    expect(readConfiguredPollIntervalMs("120000")).toBe(60000);
+
+    const invalidEnvSource = resolveConfiguredDashboardDataSource("https://user:pass@bad.example");
+    await expect(invalidEnvSource.getDashboardData()).rejects.toThrow(/credentials/i);
   });
 });

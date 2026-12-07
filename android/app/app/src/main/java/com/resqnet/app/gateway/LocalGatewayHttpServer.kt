@@ -1,5 +1,6 @@
 package com.resqnet.app.gateway
 
+import com.resqnet.app.BuildConfig
 import com.resqnet.app.dtn.model.DtnEnvelope
 import com.resqnet.app.mesh.ingress.Dec06BinaryWireEnvelopeCodec
 import com.resqnet.app.mesh.ingress.InboundEnvelopeValidator
@@ -31,9 +32,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URLDecoder
 import java.util.Base64
 import java.util.Locale
 
@@ -356,10 +359,13 @@ class LocalGatewayHttpServer(
     private val processor: LocalGatewayIngestionProcessor,
     private val coroutineScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val pendingQueueCountProvider: (() -> Int)? = null,
+    private val debugSharedDemoPackageProvider: (suspend () -> String?)? = null,
+    private val allowedCorsOrigin: String = "*",
 ) {
     private val lock = Any()
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private var boundLanExposed: Boolean = false
 
     fun isRunning(): Boolean = synchronized(lock) {
         serverSocket?.isClosed == false && acceptJob?.isActive == true
@@ -367,6 +373,10 @@ class LocalGatewayHttpServer(
 
     fun boundPort(): Int? = synchronized(lock) {
         serverSocket?.takeIf { !it.isClosed }?.localPort
+    }
+
+    fun isLanExposed(): Boolean = synchronized(lock) {
+        isRunning() && boundLanExposed
     }
 
     fun start(
@@ -377,8 +387,12 @@ class LocalGatewayHttpServer(
             if (isRunning()) {
                 return serverSocket!!.localPort
             }
-            val socket = ServerSocket(port, 32, bindAddress)
+            val socket = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(bindAddress, port), 32)
+            }
             serverSocket = socket
+            boundLanExposed = !bindAddress.isLoopbackAddress
             processor.repository.setServerRunning(true)
             acceptJob = coroutineScope.launch(Dispatchers.IO) {
                 try {
@@ -410,6 +424,7 @@ class LocalGatewayHttpServer(
             socketToClose = serverSocket
             acceptJob = null
             serverSocket = null
+            boundLanExposed = false
         }
         processor.repository.setServerRunning(false)
         jobToCancel?.cancel()
@@ -463,6 +478,74 @@ class LocalGatewayHttpServer(
                         writeJsonResponse(output, 200, processor.repository.buildContractSecurityEventsJson())
                     }
 
+                    request.method == "GET" && path == DEMO_GATEWAY_KEY_BUNDLE_PATH -> {
+                        if (!BuildConfig.DEBUG || debugSharedDemoPackageProvider == null) {
+                            writeJsonResponse(output, 404, errorJson("NOT_FOUND", "Unknown RESQNET gateway endpoint"))
+                        } else {
+                            val encodedBundle = debugSharedDemoPackageProvider.invoke()
+                            if (encodedBundle.isNullOrBlank()) {
+                                writeJsonResponse(
+                                    output,
+                                    404,
+                                    errorJson(
+                                        "DEMO_BUNDLE_NOT_READY",
+                                        "No exported debug gateway key bundle available on this Gateway",
+                                    ),
+                                )
+                            } else {
+                                writeRawJsonTextResponse(output, 200, encodedBundle)
+                            }
+                        }
+                    }
+
+                    request.method == "POST" && isAcknowledgePath(path) -> {
+                        val pathMessageId = extractAckPathMessageId(path)
+                        val bodyJson = if (request.body.isEmpty()) {
+                            JSONObject()
+                        } else {
+                            try {
+                                JSONObject(String(request.body, Charsets.UTF_8))
+                            } catch (_: JSONException) {
+                                writeJsonResponse(
+                                    output,
+                                    400,
+                                    errorJson("INVALID_JSON", "Acknowledge body must be a valid JSON object"),
+                                )
+                                return
+                            }
+                        }
+                        val effectiveMessageId = (pathMessageId ?: bodyJson.optString("message_id", "")).trim()
+                        val dispatcherId = bodyJson.optString("dispatcher_id", GatewayIncidentRepository.DEFAULT_DISPATCHER_ID)
+                        val note = bodyJson.optString("note", "").takeIf { it.isNotBlank() }
+                        when (
+                            val ackOutcome = processor.repository.acknowledgeIncident(
+                                messageId = effectiveMessageId,
+                                dispatcherId = dispatcherId,
+                                note = note,
+                            )
+                        ) {
+                            is GatewayIncidentRepository.DispatcherAckOutcome.Acknowledged -> {
+                                writeJsonResponse(output, ackOutcome.httpStatus, ackOutcome.response.toJson())
+                            }
+
+                            is GatewayIncidentRepository.DispatcherAckOutcome.NotFound -> {
+                                writeJsonResponse(
+                                    output,
+                                    404,
+                                    errorJson("INCIDENT_NOT_FOUND", ackOutcome.safeMessage),
+                                )
+                            }
+
+                            is GatewayIncidentRepository.DispatcherAckOutcome.InvalidRequest -> {
+                                writeJsonResponse(
+                                    output,
+                                    400,
+                                    errorJson("INVALID_ACK_REQUEST", ackOutcome.safeMessage),
+                                )
+                            }
+                        }
+                    }
+
                     request.method == "POST" && (path == "/api/v1/incidents/ingest" || path == "/api/v1/sos/envelope") -> {
                         val bodyJson = try {
                             JSONObject(String(request.body, Charsets.UTF_8))
@@ -511,6 +594,17 @@ class LocalGatewayHttpServer(
             } catch (_: IOException) {
             }
         }
+    }
+
+    private fun isAcknowledgePath(path: String): Boolean =
+        path == "/api/v1/incidents/acknowledge" ||
+            (path.startsWith("/api/v1/incidents/") && path.endsWith("/acknowledge"))
+
+    private fun extractAckPathMessageId(path: String): String? {
+        if (!path.startsWith("/api/v1/incidents/") || !path.endsWith("/acknowledge")) return null
+        val middle = path.removePrefix("/api/v1/incidents/").removeSuffix("/acknowledge").trim('/')
+        if (middle.isEmpty() || middle.contains('/')) return null
+        return runCatching { URLDecoder.decode(middle, "UTF-8") }.getOrNull()
     }
 
     private data class ParsedHttpRequest(
@@ -595,7 +689,11 @@ class LocalGatewayHttpServer(
     }
 
     private fun writeJsonResponse(output: OutputStream, status: Int, body: JSONObject) {
-        val bodyBytes = body.toString().toByteArray(Charsets.UTF_8)
+        writeRawJsonTextResponse(output, status, body.toString())
+    }
+
+    private fun writeRawJsonTextResponse(output: OutputStream, status: Int, jsonText: String) {
+        val bodyBytes = jsonText.toByteArray(Charsets.UTF_8)
         val reason = when (status) {
             200 -> "OK"
             201 -> "Created"
@@ -620,9 +718,11 @@ class LocalGatewayHttpServer(
     }
 
     private fun StringBuilder.appendCorsHeaders() {
-        append("Access-Control-Allow-Origin: *\r\n")
+        val safeOrigin = allowedCorsOrigin.replace("\r", "").replace("\n", "").trim().ifEmpty { "*" }
+        append("Access-Control-Allow-Origin: ").append(safeOrigin).append("\r\n")
         append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
         append("Access-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key\r\n")
+        append("Access-Control-Allow-Private-Network: true\r\n")
         append("Cache-Control: no-store\r\n")
     }
 
@@ -635,6 +735,7 @@ class LocalGatewayHttpServer(
 
     companion object {
         const val DEFAULT_GATEWAY_PORT: Int = 8080
+        const val DEMO_GATEWAY_KEY_BUNDLE_PATH: String = "/api/v1/demo/gateway-key-bundle"
         private const val CLIENT_TIMEOUT_MILLIS: Int = 10_000
         private const val MAX_HEADER_BYTES: Int = 16 * 1024
         private const val MAX_BODY_BYTES: Int = 64 * 1024

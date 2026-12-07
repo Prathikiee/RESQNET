@@ -719,4 +719,111 @@ describe("RESQNET dashboard", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("renders DTN telemetry, node transport, and supports live SOS dispatcher acknowledgement", async () => {
+    const user = userEvent.setup();
+    let isAcknowledged = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/acknowledge") && init?.method === "POST") {
+        isAcknowledged = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            message_id: "SOS-ACK-1",
+            incident_id: "inc-SOS-ACK-1",
+            acknowledgement_id: "dack-777",
+            acknowledged_at: "2026-12-07T18:10:00Z",
+            acknowledged_by: "command-dispatcher",
+            duplicate: false,
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          alerts: [
+            {
+              id: "SOS-ACK-1",
+              type: "Medical",
+              description: "Dispatcher ack flow check",
+              location: "12.9716, 77.5946",
+              time: "2026-12-07T18:05:00Z",
+              priority: "Critical",
+              deliveryState: "DELIVERED_TO_DASHBOARD",
+              ...(isAcknowledged
+                ? {
+                    acknowledgedAt: "2026-12-07T18:10:00Z",
+                    acknowledgedBy: "command-dispatcher",
+                  }
+                : {}),
+              securityMetadata: {
+                signatureState: "SIGNATURE_VERIFIED",
+                senderAuthorizationState: "SENDER_AUTHORIZED",
+                payloadState: "DECRYPTED_SUCCESS",
+                replayState: "CLEAR",
+              },
+            },
+          ],
+          networkNodes: [
+            {
+              id: "ble:vivo-peer",
+              name: "BLE Peer vivo (-49 dBm)",
+              status: "Online",
+              transport: "BLE",
+              rssiDbm: -49,
+            },
+          ],
+          gatewayStatus: { connectionState: "Connected", detail: "Online" },
+          securityFeedStatus: "connected",
+          securityEvents: [
+            {
+              id: "evt-ack-check",
+              description: "Verified & decrypted SOS",
+              time: "2026-12-07T18:05:01Z",
+              eventType: "SIGNATURE_VERIFIED",
+              severity: "INFO",
+            },
+          ],
+          dtnTelemetry: {
+            totalEnvelopes: 2,
+            queuedOffline: 1,
+            transmitting: 0,
+            forwardedToPeer: 0,
+            deliveredToGateway: 1,
+            expired: 0,
+            failed: 0,
+          },
+          trustSummary: {
+            mode: "LOCAL_DEMO_GENERATED",
+            localGatewayDecryptionReady: true,
+          },
+          server_time: "2026-12-07T18:05:05Z",
+        }),
+      } as Response;
+    });
+
+    try {
+      await renderDashboard(demoDashboardData);
+      await user.type(
+        screen.getByLabelText("Gateway API URL"),
+        "http://127.0.0.1:8080",
+      );
+      await user.click(screen.getByRole("button", { name: "Connect Gateway" }));
+
+      expect(await screen.findByText("Dispatcher ack flow check")).toBeInTheDocument();
+      expect(screen.getByText(/DTN Queue: Pending 1/)).toBeInTheDocument();
+      expect(screen.getByText(/Decrypt Ready: Yes/)).toBeInTheDocument();
+      expect(screen.getByText("BLE (-49 dBm)")).toBeInTheDocument();
+      expect(screen.getAllByText("SIGNATURE_VERIFIED")).toHaveLength(2);
+      expect(screen.getByText("INFO")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Acknowledge SOS alert SOS-ACK-1" }));
+      expect(await screen.findByText(/Acknowledged · command-dispatcher/)).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

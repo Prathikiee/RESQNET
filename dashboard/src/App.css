@@ -1204,3 +1204,33 @@ select {
   color: #324036;
 }
 
+.telemetry-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ack-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #d9efe1;
+  color: #185c30;
+}
+
+.live-ack-button {
+  background: #23472c;
+  color: #ffffff;
+  border-color: #23472c;
+}
+
+.ack-feedback {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #23472c;
+}
+
+

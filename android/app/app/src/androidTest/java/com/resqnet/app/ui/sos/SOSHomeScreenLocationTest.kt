@@ -127,7 +127,7 @@ class SOSHomeScreenLocationTest {
         composeRule.onNodeWithText("Medical").performScrollTo().performClick()
         composeRule.onNodeWithText("PREPARE SOS ALERT").performScrollTo().performClick()
         composeRule.onNodeWithText("CONFIRM SOS").performScrollTo().performClick()
-        composeRule.onNodeWithText("SOS CONFIRMED LOCALLY — NOT TRANSMITTED")
+        composeRule.onNodeWithText("LOCAL PREVIEW ONLY — NO DTN GATEWAY WIRED")
             .performScrollTo()
             .assertIsDisplayed()
     }
@@ -223,6 +223,80 @@ class SOSHomeScreenLocationTest {
             .performTextInput("Trapped on 2nd floor")
 
         composeRule.onNodeWithText("Trapped on 2nd floor")
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun confirmSos_submitsOnceToGateway_andDisplaysQueuedOfflineStatus() {
+        var submitCalls = 0
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "ui-queued-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = object : com.resqnet.app.domain.sos.SosSubmissionGateway {
+                override suspend fun submit(
+                    draft: com.resqnet.app.domain.sos.SosDraft,
+                ): com.resqnet.app.domain.sos.SosSubmissionResult {
+                    submitCalls++
+                    return com.resqnet.app.domain.sos.SosSubmissionResult.QueuedOffline(draft.messageId)
+                }
+            },
+        )
+
+        composeRule.setContent {
+            ResqnetTheme {
+                SOSHomeScreen(viewModel = viewModel)
+            }
+        }
+
+        composeRule.onNodeWithText("Medical").performScrollTo().performClick()
+        composeRule.onNodeWithText("PREPARE SOS ALERT").performScrollTo().performClick()
+        composeRule.onNodeWithText("CONFIRM SOS").performScrollTo().performClick()
+
+        composeRule.onNodeWithText("QUEUED IN LOCAL DTN (ENCRYPTED)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("CONFIRM SOS").assertDoesNotExist()
+        assertEquals(1, submitCalls)
+    }
+
+    @Test
+    fun confirmSos_whenGatewayReturnsNonRetryableFailure_displaysRejectedBanner() {
+        val viewModel = SosViewModel(
+            draftFactory = SosDraftFactory(
+                timeProvider = { 1793085339000L },
+                messageIdProvider = { "ui-nonretry-1" },
+            ),
+            coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            submissionGateway = object : com.resqnet.app.domain.sos.SosSubmissionGateway {
+                override suspend fun submit(
+                    draft: com.resqnet.app.domain.sos.SosDraft,
+                ): com.resqnet.app.domain.sos.SosSubmissionResult =
+                    com.resqnet.app.domain.sos.SosSubmissionResult.Failed(
+                        messageId = draft.messageId,
+                        deliveryState = com.resqnet.app.domain.sos.SosDeliveryState.REJECTED_OR_FAILED,
+                        isRetryable = false,
+                    )
+            },
+        )
+
+        composeRule.setContent {
+            ResqnetTheme {
+                SOSHomeScreen(viewModel = viewModel)
+            }
+        }
+
+        composeRule.onNodeWithText("Fire").performScrollTo().performClick()
+        composeRule.onNodeWithText("PREPARE SOS ALERT").performScrollTo().performClick()
+        composeRule.onNodeWithText("CONFIRM SOS").performScrollTo().performClick()
+
+        composeRule.onNodeWithText("SOS REJECTED (NON-RETRYABLE)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("DISMISS / RESET SOS")
+            .performScrollTo()
             .assertIsDisplayed()
     }
 }
