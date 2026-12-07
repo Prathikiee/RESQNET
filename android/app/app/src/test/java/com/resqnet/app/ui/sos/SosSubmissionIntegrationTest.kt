@@ -178,6 +178,82 @@ class SosSubmissionIntegrationTest {
             assertNotNull(app.database!!.envelopeDao().getEnvelopeById("p0-real-sos-1"))
         }
 
+    @Test
+    fun confirmAndSubmitSos_provisionedDemoTrustWithBlankMessage_queuesOfflinePersistsAndRejectsDuplicates() =
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<DtnResqnetApplication>()
+            app.startupRecoveryJob?.join()
+            val testProtection = InMemoryAesProtectionProvider()
+            app.dtnInitializer = object : DtnInitializer() {
+                override fun createKeyProtectionProvider(context: Context): KeyProtectionProvider = testProtection
+
+                override fun createSigningProvider(
+                    context: Context,
+                    keyProtectionProvider: KeyProtectionProvider,
+                ): HybridEd25519SigningProvider = HybridEd25519SigningProvider(
+                    keyProtectionProvider = keyProtectionProvider,
+                    recordStore = FileSigningKeyRecordStore(
+                        File(context.filesDir, FileSigningKeyRecordStore.DEFAULT_SUBDIRECTORY),
+                    ),
+                    apiLevelProvider = { 30 },
+                    keystoreBackendProvider = { null },
+                )
+            }
+            app.onCreate()
+            app.startupRecoveryJob?.join()
+
+            assertTrue(app.enableLocalDemoTrustMode() is SecurityOutcome.Success)
+
+            var sequence = 0
+            val viewModel = SosViewModel(
+                draftFactory = SosDraftFactory(
+                    timeProvider = { System.currentTimeMillis() },
+                    messageIdProvider = {
+                        sequence++
+                        "p0-blank-msg-1"
+                    },
+                ),
+                coroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+                submissionGateway = app.sosSubmissionGateway!!,
+            )
+
+            viewModel.onEmergencySelected("Medical")
+            viewModel.onPrepareSos()
+            assertTrue(viewModel.confirmAndSubmitSos())
+            assertFalse(viewModel.confirmAndSubmitSos())
+            assertEquals(1, sequence)
+
+            val uiState = withTimeout(3_000L) {
+                viewModel.uiState.first { it.submissionResult != null }
+            }
+            assertEquals(SosDeliveryState.QUEUED_OFFLINE, uiState.deliveryState)
+            assertEquals(
+                SosSubmissionResult.QueuedOffline("p0-blank-msg-1"),
+                uiState.submissionResult,
+            )
+
+            val persisted = app.database!!.envelopeDao().getEnvelopeById("p0-blank-msg-1")
+            assertNotNull(persisted)
+            assertEquals(DtnDeliveryState.QUEUED_OFFLINE.name, persisted!!.deliveryState)
+
+            // Duplicate submission protection continues working for blank-description SOS
+            viewModel.onPrepareSos()
+            assertTrue(viewModel.confirmAndSubmitSos())
+            val dupState = withTimeout(3_000L) {
+                viewModel.uiState.first { it.submissionResult != null }
+            }
+            assertEquals(SosDeliveryState.REJECTED_OR_FAILED, dupState.deliveryState)
+            assertEquals(
+                SosSubmissionResult.Failed(
+                    messageId = "p0-blank-msg-1",
+                    deliveryState = SosDeliveryState.REJECTED_OR_FAILED,
+                    isRetryable = false,
+                ),
+                dupState.submissionResult,
+            )
+            assertNotNull(app.database!!.envelopeDao().getEnvelopeById("p0-blank-msg-1"))
+        }
+
     private class InMemoryAesProtectionProvider : KeyProtectionProvider {
         private val keys = ConcurrentHashMap<String, SecretKey>()
         private val random = SecureRandom()

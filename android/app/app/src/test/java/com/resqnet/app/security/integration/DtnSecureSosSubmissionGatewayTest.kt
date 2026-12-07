@@ -12,6 +12,7 @@ import com.resqnet.app.dtn.db.DtnDatabase
 import com.resqnet.app.dtn.ingress.SecureDtnIngress
 import com.resqnet.app.dtn.queue.DtnQueueManager
 import com.resqnet.app.dtn.security.RoomReplayRecordStore
+import com.resqnet.app.gateway.DecryptedSosPayloadParser
 import com.resqnet.app.mesh.ingress.Dec06BinaryWireEnvelopeCodec
 import com.resqnet.app.mesh.ingress.MeshIngressOutcome
 import com.resqnet.app.mesh.ingress.MeshToDtnIngressBridge
@@ -56,6 +57,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -226,6 +228,160 @@ class DtnSecureSosSubmissionGatewayTest {
             assertEquals("Severe bleeding on 2nd floor", json.getString("incident_description"))
             assertEquals(12.9716, json.getJSONObject("location").getDouble("latitude"), 1e-6)
         }
+    }
+
+    @Test
+    fun submitWithBlankDescriptionSealsPersistsAndDecryptsWithFallbackDescription() = runBlocking {
+        val keyProtection = InMemoryAesProtectionProvider()
+        val signingProvider = HybridEd25519SigningProvider(
+            keyProtectionProvider = keyProtection,
+            recordStore = InMemorySigningKeyRecordStore(),
+            apiLevelProvider = { 30 },
+            keystoreBackendProvider = { null },
+        )
+        val hpkeManager = KeystoreProtectedHpkeRecipientKeyManager(keyProtection, InMemoryHpkeKeyRecordStore())
+        val hpkeCipher = TinkHpkeDekCipher(hpkeManager)
+
+        val gatewayKeyId = KeyId("gw-blank-desc")
+        val gatewayHandle = DecryptionKeyHandle(KeyAlias("gw.blank.desc"), keyId = gatewayKeyId)
+        val gatewayPub = (hpkeManager.getOrCreateRecipientKey(gatewayHandle) as SecurityOutcome.Success).value.publicKey!!
+        val keyProvider = ProvisionedRecipientEncryptionKeyProvider(
+            listOf(RecipientEncryptionKeyDescriptor(gatewayKeyId, gatewayPub)),
+        )
+
+        val now = 2_000_000L
+        val senderQueue = DtnQueueManager(senderDb, currentTimeMillis = { now })
+        val gateway = DtnSecureSosSubmissionGateway(
+            sealer = OutboundSosSecuritySealer(
+                signingKeyManager = signingProvider,
+                messageSigner = signingProvider,
+                encryptionKeyProvider = keyProvider,
+                dekGenerator = dekGenerator,
+                payloadCipher = aeadCipher,
+                hpkeDekCipher = hpkeCipher,
+            ),
+            dtnQueueManager = senderQueue,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val draft = SosDraft(
+            messageId = "sos-blank-desc-1",
+            category = EmergencyCategory.MEDICAL,
+            description = "",
+            creationTimeMillis = now,
+        )
+
+        val result = gateway.submit(draft)
+        assertTrue(result is SosSubmissionResult.QueuedOffline)
+        assertEquals(SosDeliveryState.QUEUED_OFFLINE, result.deliveryState)
+
+        val persisted = senderDb.envelopeDao().getEnvelopeById("sos-blank-desc-1")
+        assertNotNull(persisted)
+
+        val wireCodec = Dec06BinaryWireEnvelopeCodec()
+        val parsed = (wireCodec.parse(persisted!!.rawEnvelopeBytes) as com.resqnet.app.mesh.ingress.WireEnvelopeParseResult.Parsed).envelope
+        val gatewayPort = CoordinatorGatewayDecryptionPort(
+            coordinator = SecurityVerificationCoordinator(
+                signatureVerifier = verifier,
+                senderTrustEvaluator = DefaultSenderTrustEvaluator(),
+                replayDetector = DefaultReplayDetector(InMemoryReplayRecordStore(), currentTimeMillis = { now + 5_000L }),
+            ),
+            hpkeDekCipher = hpkeCipher,
+            payloadCipher = aeadCipher,
+        )
+        val gwRes = gatewayPort.verifyAndDecryptDec03(
+            Dec03GatewayDecryptionRequest(
+                header = CanonicalHeaderMetadata(
+                    protocolVersion = parsed.protocolVersion,
+                    messageId = parsed.messageId,
+                    senderPublicKey = parsed.senderPublicKeyBytes(),
+                    creationTimeMillis = parsed.creationTimeMillis,
+                    ttlExpiryMillis = parsed.ttlExpiryMillis,
+                    priority = parsed.priorityRaw,
+                    coarseCategory = parsed.coarseCategory,
+                    locationFlag = parsed.locationFlag,
+                    recipientKeyId = parsed.recipientKeyId,
+                ),
+                signature = SignatureBytes(parsed.signatureBytes()),
+                claimedCategory = SenderCategory.ANONYMOUS_CITIZEN,
+                requestedOperation = SecurityOperation.SEND_SOS,
+                decryptionKey = gatewayHandle,
+                encapsulatedDek = com.resqnet.app.security.crypto.HpkeEncapsulatedDek(parsed.encapsulatedDekBytes()!!),
+                sealedPayload = AesGcmSealedPayload(parsed.nonceIvBytes(), parsed.encryptedPayloadBytes(), parsed.authTagBytes()),
+                hpkeContextInfo = "RESQNET-SOS-HPKE-V1".toByteArray(Charsets.US_ASCII),
+                receivedCanonicalSignedBytes = parsed.canonicalSignedBytes(),
+            ),
+        )
+        assertTrue(gwRes is GatewayDecryptionOutcome.Decrypted)
+        (gwRes as GatewayDecryptionOutcome.Decrypted).use { plain ->
+            val plainBytes = plain.toByteArray()
+            val json = JSONObject(plainBytes.decodeToString())
+            assertEquals("MEDICAL", json.getString("emergency_category"))
+            assertEquals("", json.getString("incident_description"))
+
+            val parsedPayload = DecryptedSosPayloadParser.parse(
+                plaintextBytes = plainBytes,
+                fallbackCategoryCode = EmergencyCategory.MEDICAL.ordinal,
+                fallbackCreatedAtMillis = now,
+            )
+            assertNotNull(parsedPayload)
+            assertEquals("Emergency SOS (Medical)", parsedPayload!!.description)
+        }
+    }
+
+    @Test
+    fun submitRejectsInvalidDraftsWithoutRoomPersistence() = runBlocking {
+        val keyProtection = InMemoryAesProtectionProvider()
+        val signingProvider = HybridEd25519SigningProvider(
+            keyProtectionProvider = keyProtection,
+            recordStore = InMemorySigningKeyRecordStore(),
+            apiLevelProvider = { 30 },
+            keystoreBackendProvider = { null },
+        )
+        val hpkeManager = KeystoreProtectedHpkeRecipientKeyManager(keyProtection, InMemoryHpkeKeyRecordStore())
+        val hpkeCipher = TinkHpkeDekCipher(hpkeManager)
+        val logs = mutableListOf<String>()
+
+        val gateway = DtnSecureSosSubmissionGateway(
+            sealer = OutboundSosSecuritySealer(
+                signingKeyManager = signingProvider,
+                messageSigner = signingProvider,
+                encryptionKeyProvider = UnprovisionedEncryptionKeyProvider(),
+                dekGenerator = dekGenerator,
+                payloadCipher = aeadCipher,
+                hpkeDekCipher = hpkeCipher,
+            ),
+            dtnQueueManager = DtnQueueManager(senderDb, currentTimeMillis = { 2_000_000L }),
+            ioDispatcher = Dispatchers.Unconfined,
+            safeLogger = { logs += it },
+        )
+
+        val blankIdResult = gateway.submit(
+            SosDraft(
+                messageId = "   ",
+                category = EmergencyCategory.FIRE,
+                description = "Fire",
+                creationTimeMillis = 2_000_000L,
+            ),
+        )
+        assertTrue(blankIdResult is SosSubmissionResult.Failed)
+        assertEquals(SosDeliveryState.REJECTED_OR_FAILED, blankIdResult.deliveryState)
+        assertFalse((blankIdResult as SosSubmissionResult.Failed).isRetryable)
+
+        val negativeTimeResult = gateway.submit(
+            SosDraft(
+                messageId = "sos-neg-time-1",
+                category = EmergencyCategory.FIRE,
+                description = "Fire",
+                creationTimeMillis = -1L,
+            ),
+        )
+        assertTrue(negativeTimeResult is SosSubmissionResult.Failed)
+        assertEquals(SosDeliveryState.REJECTED_OR_FAILED, negativeTimeResult.deliveryState)
+        assertFalse((negativeTimeResult as SosSubmissionResult.Failed).isRetryable)
+
+        assertEquals(2, logs.count { it == "event=OUTBOUND_SOS_REJECTED reason=INVALID_DRAFT" })
+        assertEquals(0, senderDb.envelopeDao().countEnvelopes())
     }
 
     @Test

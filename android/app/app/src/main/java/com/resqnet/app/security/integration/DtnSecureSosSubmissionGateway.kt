@@ -70,7 +70,7 @@ class DtnSecureSosSubmissionGateway(
     }
 
     override suspend fun submit(draft: SosDraft): SosSubmissionResult = withContext(ioDispatcher) {
-        if (draft.messageId.isBlank() || draft.description.isBlank() || draft.creationTimeMillis < 0L) {
+        if (draft.messageId.isBlank() || draft.creationTimeMillis < 0L) {
             safeLogger("event=OUTBOUND_SOS_REJECTED reason=INVALID_DRAFT")
             return@withContext SosSubmissionResult.Failed(
                 messageId = draft.messageId.ifBlank { "invalid" },
