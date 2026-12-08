@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import com.resqnet.app.dtn.queue.DtnTransportBridge
 import com.resqnet.app.mesh.adapter.BleAdapterManager
 import com.resqnet.app.mesh.config.MeshProtocolConfig
@@ -108,6 +109,7 @@ private class LegacyWrappingGattSession(
 
 internal class AndroidBleGattClientController(
     context: Context,
+    private val safeLogger: (String) -> Unit = { msg -> Log.i(BLE_LOG_TAG, msg) },
 ) : BleGattClientController {
     private val appContext = context.applicationContext
 
@@ -155,11 +157,13 @@ internal class AndroidBleGattClientController(
                 SessionOpenAttemptResult.SecurityDenied -> return null
                 SessionOpenAttemptResult.TransientFailure -> {
                     if (attempt + 1 < MAX_CONNECT_ATTEMPTS) {
+                        safeLogger("GATT_CONNECT_RETRY nextAttempt=${attempt + 2} maxAttempts=$MAX_CONNECT_ATTEMPTS")
                         delay(CONNECT_RETRY_DELAY_MILLIS)
                     }
                 }
             }
         }
+        safeLogger("GATT_SESSION_OPEN_FAILED attempts=$MAX_CONNECT_ATTEMPTS")
         return null
     }
 
@@ -210,6 +214,7 @@ internal class AndroidBleGattClientController(
 
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                safeLogger("GATT_CONNECTION_STATE status=$status newState=$newState")
                 if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                     closed.set(true)
                     if (!connectedDeferred.isCompleted) {
@@ -231,6 +236,7 @@ internal class AndroidBleGattClientController(
                 } else {
                     defaultMtu
                 }
+                safeLogger("GATT_MTU_NEGOTIATED status=$status mtu=$mtu effective=$effective")
                 if (!mtuDeferred.isCompleted) {
                     mtuDeferred.complete(effective)
                 }
@@ -238,10 +244,22 @@ internal class AndroidBleGattClientController(
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                 if (status != BluetoothGatt.GATT_SUCCESS) {
+                    safeLogger("GATT_SERVICE_DISCOVERY_FAILED status=$status")
                     if (!servicesDeferred.isCompleted) servicesDeferred.complete(null)
                     return
                 }
-                val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(characteristicUuid)
+                val service = gatt.getService(serviceUuid)
+                if (service == null) {
+                    safeLogger("GATT_SERVICE_MISSING uuid=$serviceUuid")
+                    if (!servicesDeferred.isCompleted) servicesDeferred.complete(null)
+                    return
+                }
+                val characteristic = service.getCharacteristic(characteristicUuid)
+                if (characteristic == null) {
+                    safeLogger("GATT_CHARACTERISTIC_MISSING service=$serviceUuid char=$characteristicUuid")
+                } else {
+                    safeLogger("GATT_SERVICE_DISCOVERED service=$serviceUuid char=$characteristicUuid")
+                }
                 if (!servicesDeferred.isCompleted) {
                     servicesDeferred.complete(characteristic)
                 }
@@ -252,6 +270,7 @@ internal class AndroidBleGattClientController(
                 characteristic: BluetoothGattCharacteristic,
                 status: Int,
             ) {
+                safeLogger("GATT_WRITE_CALLBACK status=$status")
                 val pending = synchronized(lock) {
                     val current = activeWriteDeferred
                     activeWriteDeferred = null
@@ -261,11 +280,16 @@ internal class AndroidBleGattClientController(
             }
         }
 
+        safeLogger("GATT_CONNECT_INITIATED transport=LE")
         val openedGatt = try {
             device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
         } catch (_: SecurityException) {
+            safeLogger("GATT_CONNECT_SECURITY_EXCEPTION")
             return SessionOpenAttemptResult.SecurityDenied
-        } ?: return SessionOpenAttemptResult.TransientFailure
+        } ?: run {
+            safeLogger("GATT_CONNECT_NULL")
+            return SessionOpenAttemptResult.TransientFailure
+        }
 
         synchronized(lock) {
             gattRef = openedGatt
@@ -274,24 +298,34 @@ internal class AndroidBleGattClientController(
         try {
             val connected = withTimeoutOrNull(connectTimeoutMillis) {
                 connectedDeferred.await()
-            } ?: false
+            } ?: run {
+                safeLogger("GATT_CONNECT_TIMEOUT timeoutMs=$connectTimeoutMillis")
+                false
+            }
             if (!connected || closed.get()) {
+                safeLogger("GATT_CONNECT_ABORTED connected=$connected closed=${closed.get()}")
                 cleanupGatt()
                 return SessionOpenAttemptResult.TransientFailure
             }
 
             val negotiatedMtu = if (requestedMtu > defaultMtu) {
+                safeLogger("GATT_MTU_REQUESTED requested=$requestedMtu")
                 val mtuStarted = try {
                     openedGatt.requestMtu(requestedMtu)
                 } catch (_: SecurityException) {
+                    safeLogger("GATT_MTU_SECURITY_EXCEPTION")
                     cleanupGatt()
                     return SessionOpenAttemptResult.SecurityDenied
                 }
                 if (mtuStarted) {
                     withTimeoutOrNull(MTU_NEGOTIATION_TIMEOUT_MILLIS) {
                         mtuDeferred.await()
-                    } ?: defaultMtu
+                    } ?: run {
+                        safeLogger("GATT_MTU_TIMEOUT fallback=$defaultMtu")
+                        defaultMtu
+                    }
                 } else {
+                    safeLogger("GATT_MTU_REQUEST_FAILED fallback=$defaultMtu")
                     defaultMtu
                 }
             } else {
@@ -299,17 +333,21 @@ internal class AndroidBleGattClientController(
             }
 
             if (closed.get()) {
+                safeLogger("GATT_DISCONNECTED_BEFORE_DISCOVERY")
                 cleanupGatt()
                 return SessionOpenAttemptResult.TransientFailure
             }
 
+            safeLogger("GATT_SERVICE_DISCOVERY_STARTED")
             val discoveryStarted = try {
                 openedGatt.discoverServices()
             } catch (_: SecurityException) {
+                safeLogger("GATT_SERVICE_DISCOVERY_SECURITY_EXCEPTION")
                 cleanupGatt()
                 return SessionOpenAttemptResult.SecurityDenied
             }
             if (!discoveryStarted) {
+                safeLogger("GATT_SERVICE_DISCOVERY_START_FAILED")
                 cleanupGatt()
                 return SessionOpenAttemptResult.TransientFailure
             }
@@ -318,6 +356,7 @@ internal class AndroidBleGattClientController(
                 servicesDeferred.await()
             }
             if (characteristic == null || closed.get()) {
+                safeLogger("GATT_SERVICE_DISCOVERY_ABORTED charFound=${characteristic != null} closed=${closed.get()}")
                 cleanupGatt()
                 return SessionOpenAttemptResult.TransientFailure
             }
@@ -355,9 +394,11 @@ internal class AndroidBleGattClientController(
                                 val writeInitiation = try {
                                     initiateCharacteristicWrite(openedGatt, characteristic, frame)
                                 } catch (_: SecurityException) {
+                                    safeLogger("GATT_WRITE_SECURITY_EXCEPTION attempt=$attempt bytes=${frame.size}")
                                     synchronized(lock) { activeWriteDeferred = null }
                                     return@withTimeoutOrNull BleGattFrameSendStatus.UNAVAILABLE
                                 }
+                                safeLogger("GATT_WRITE_INITIATED attempt=$attempt bytes=${frame.size} result=$writeInitiation")
 
                                 when (writeInitiation) {
                                     WriteInitResult.STARTED -> Unit
@@ -368,6 +409,7 @@ internal class AndroidBleGattClientController(
                                             }
                                         }
                                         if (attempt < maxChunkRetries) {
+                                            safeLogger("GATT_WRITE_RETRY attempt=$attempt reason=BUSY")
                                             delay(RETRY_BACKOFF_MILLIS * (attempt + 1))
                                             continue
                                         }
@@ -394,6 +436,7 @@ internal class AndroidBleGattClientController(
                                         return@withTimeoutOrNull BleGattFrameSendStatus.CONNECTION_LOST
 
                                     gattStatus == GATT_BUSY_STATUS && attempt < maxChunkRetries -> {
+                                        safeLogger("GATT_WRITE_RETRY attempt=$attempt status=$gattStatus")
                                         delay(RETRY_BACKOFF_MILLIS * (attempt + 1))
                                         continue
                                     }
@@ -411,10 +454,12 @@ internal class AndroidBleGattClientController(
                         }
                         BleGattFrameSendStatus.SENT
                     }
-                    return result ?: run {
+                    val finalResult = result ?: run {
                         close()
                         BleGattFrameSendStatus.TIMED_OUT
                     }
+                    safeLogger("GATT_SEND_FRAMES_RESULT status=$finalResult frames=${frames.size}")
+                    return finalResult
                 }
 
                 override fun close() {
@@ -427,7 +472,8 @@ internal class AndroidBleGattClientController(
             closed.set(true)
             cleanupGatt()
             throw cancelled
-        } catch (_: Exception) {
+        } catch (ex: Exception) {
+            safeLogger("GATT_SESSION_EXCEPTION type=${ex.javaClass.simpleName}")
             closed.set(true)
             cleanupGatt()
             return SessionOpenAttemptResult.TransientFailure
@@ -479,6 +525,7 @@ internal class AndroidBleGattClientController(
         const val RETRY_BACKOFF_MILLIS: Long = 25L
         const val MAX_CONNECT_ATTEMPTS: Int = 2
         const val CONNECT_RETRY_DELAY_MILLIS: Long = 150L
+        const val BLE_LOG_TAG: String = "RESQNET_BLE"
     }
 }
 
@@ -517,6 +564,7 @@ class BleGattOutgoingSender internal constructor(
     private val frameReassemblyConfig: FrameReassemblyConfig = FrameReassemblyConfig(),
     private val envelopeTransferTimeoutMillis: Long = DEFAULT_TRANSFER_TIMEOUT_MILLIS,
     private val maxChunkRetries: Int = BleGattClientSession.DEFAULT_MAX_CHUNK_RETRIES,
+    private val safeLogger: (String) -> Unit = { msg -> Log.i(BLE_LOG_TAG, msg) },
 ) {
     constructor(
         context: Context,
@@ -589,14 +637,22 @@ class BleGattOutgoingSender internal constructor(
 
         var sessionHookOpened = false
         try {
+            safeLogger("BLE_PEER_SYNC_START peerId=${peer.peerId} rssi=${peer.rssi}")
             val status = adapterManager.getStatus(
                 capabilities = setOf(BlePermissionManager.Capability.CONNECT),
                 sdkInt = sdkInt,
             )
             when (status.state) {
-                BleAdapterManager.State.UNSUPPORTED -> return OutboundMeshTransferResult.Unsupported
-                BleAdapterManager.State.BLUETOOTH_DISABLED -> return OutboundMeshTransferResult.BluetoothDisabled
+                BleAdapterManager.State.UNSUPPORTED -> {
+                    safeLogger("BLE_PEER_SYNC_BLOCKED peerId=${peer.peerId} state=UNSUPPORTED")
+                    return OutboundMeshTransferResult.Unsupported
+                }
+                BleAdapterManager.State.BLUETOOTH_DISABLED -> {
+                    safeLogger("BLE_PEER_SYNC_BLOCKED peerId=${peer.peerId} state=BLUETOOTH_DISABLED")
+                    return OutboundMeshTransferResult.BluetoothDisabled
+                }
                 BleAdapterManager.State.PERMISSION_REQUIRED -> {
+                    safeLogger("BLE_PEER_SYNC_BLOCKED peerId=${peer.peerId} state=PERMISSION_REQUIRED")
                     return OutboundMeshTransferResult.PermissionRequired(status.missingPermissions)
                 }
                 BleAdapterManager.State.READY -> Unit
@@ -604,6 +660,7 @@ class BleGattOutgoingSender internal constructor(
 
             val pending = dtnTransportBridge.getPendingEnvelopesForTransmission(maxBatchCount)
             if (pending.isEmpty()) {
+                safeLogger("BLE_PEER_SYNC_SKIPPED_EMPTY_QUEUE peerId=${peer.peerId}")
                 return OutboundMeshTransferResult.Completed(
                     attemptedCount = 0,
                     succeededCount = 0,
@@ -615,6 +672,7 @@ class BleGattOutgoingSender internal constructor(
             val requestedMtu = MeshProtocolConfig.BLE_DEFAULT_REQUESTED_MTU
                 .coerceAtLeast(MeshProtocolConfig.BLE_MIN_ATT_MTU)
 
+            safeLogger("BLE_GATT_CONNECT_BEGIN peerId=${peer.peerId} pendingCount=${pending.size}")
             onBeforeSessionOpen?.invoke()
             sessionHookOpened = true
 
@@ -625,14 +683,17 @@ class BleGattOutgoingSender internal constructor(
                 requestedMtu = requestedMtu,
                 defaultMtu = MeshProtocolConfig.BLE_MIN_ATT_MTU,
                 connectTimeoutMillis = envelopeTransferTimeoutMillis,
-            ) ?: return OutboundMeshTransferResult.Completed(
-                attemptedCount = 0,
-                succeededCount = 0,
-                failedCount = 0,
-                skippedOrUnclaimedCount = 0,
-                negotiatedMtu = null,
-                abortedDueToLinkLoss = true,
-            )
+            ) ?: run {
+                safeLogger("BLE_GATT_CONNECT_FAILED peerId=${peer.peerId}")
+                return OutboundMeshTransferResult.Completed(
+                    attemptedCount = 0,
+                    succeededCount = 0,
+                    failedCount = 0,
+                    skippedOrUnclaimedCount = 0,
+                    negotiatedMtu = null,
+                    abortedDueToLinkLoss = true,
+                )
+            }
 
             synchronized(activeLock) {
                 activeSession = session
@@ -731,6 +792,10 @@ class BleGattOutgoingSender internal constructor(
                 }
             }
 
+            safeLogger(
+                "BLE_PEER_SYNC_COMPLETED peerId=${peer.peerId} attempted=$attempted succeeded=$succeeded " +
+                    "failed=$failed skipped=$skipped mtu=$negotiatedMtu aborted=$abortedDueToLinkLoss",
+            )
             return OutboundMeshTransferResult.Completed(
                 attemptedCount = attempted,
                 succeededCount = succeeded,
@@ -759,5 +824,6 @@ class BleGattOutgoingSender internal constructor(
     companion object {
         const val DEFAULT_MAX_BATCH_COUNT: Int = 10
         const val DEFAULT_TRANSFER_TIMEOUT_MILLIS: Long = 15_000L
+        private const val BLE_LOG_TAG: String = "RESQNET_BLE"
     }
 }

@@ -1,5 +1,6 @@
 package com.resqnet.app.mesh.ingress
 
+import android.util.Log
 import com.resqnet.app.dtn.ingress.DtnIngressResult
 import com.resqnet.app.dtn.ingress.SecureDtnIngress
 import com.resqnet.app.dtn.model.DtnEnvelope
@@ -57,7 +58,7 @@ class MeshToDtnIngressBridge(
     private val frameReassembler: TransportFrameReassembler = TransportFrameReassembler(),
     private val validator: InboundEnvelopeValidator = InboundEnvelopeValidator(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val safeLogger: (String) -> Unit = {},
+    private val safeLogger: (String) -> Unit = { msg -> Log.i("RESQNET_BLE", msg) },
 ) {
     @Volatile
     internal var onEnvelopeEnqueuedListener: ((MeshIngressOutcome.Enqueued) -> Unit)? = null

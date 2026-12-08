@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import com.resqnet.app.mesh.adapter.BleAdapterManager
 import com.resqnet.app.mesh.ingress.MeshIngressOutcome
 import com.resqnet.app.mesh.ingress.MeshToDtnIngressBridge
@@ -67,6 +68,7 @@ internal interface BleGattServerController {
 
 internal class AndroidBleGattServerController(
     context: Context,
+    private val safeLogger: (String) -> Unit = { msg -> Log.i(BLE_LOG_TAG, msg) },
 ) : BleGattServerController {
 
     private val appContext = context.applicationContext
@@ -120,14 +122,21 @@ internal class AndroidBleGattServerController(
             ) {
                 when {
                     newState == BluetoothProfile.STATE_CONNECTED &&
-                        status == BluetoothGatt.GATT_SUCCESS -> callback.onPeerConnected(device)
+                        status == BluetoothGatt.GATT_SUCCESS -> {
+                        safeLogger("GATT_SERVER_PEER_CONNECTED status=$status")
+                        callback.onPeerConnected(device)
+                    }
 
                     newState == BluetoothProfile.STATE_DISCONNECTED ||
-                        status != BluetoothGatt.GATT_SUCCESS -> callback.onPeerDisconnected(device)
+                        status != BluetoothGatt.GATT_SUCCESS -> {
+                        safeLogger("GATT_SERVER_PEER_DISCONNECTED status=$status newState=$newState")
+                        callback.onPeerDisconnected(device)
+                    }
                 }
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+                safeLogger("GATT_SERVER_MTU_CHANGED mtu=$mtu")
                 callback.onPeerMtuChanged(device, mtu)
             }
 
@@ -237,6 +246,10 @@ internal class AndroidBleGattServerController(
         } catch (_: SecurityException) {
         }
     }
+
+    private companion object {
+        const val BLE_LOG_TAG: String = "RESQNET_BLE"
+    }
 }
 
 /**
@@ -256,6 +269,7 @@ class BleGattIncomingReceiver internal constructor(
     private val gattController: BleGattServerController,
     private val coroutineScope: CoroutineScope,
     private val maxWriteChunkBytes: Int = DEFAULT_MAX_WRITE_CHUNK_BYTES,
+    private val safeLogger: (String) -> Unit = { msg -> Log.i(BLE_LOG_TAG, msg) },
 ) {
     constructor(
         context: Context,
@@ -506,6 +520,7 @@ class BleGattIncomingReceiver internal constructor(
             activeSession?.takeIf { it.id == sessionId }
         }
         if (currentSession == null) {
+            safeLogger("GATT_SERVER_WRITE_REJECTED reason=NO_ACTIVE_SESSION bytes=${value.size}")
             if (responseNeeded) {
                 gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
             }
@@ -513,18 +528,21 @@ class BleGattIncomingReceiver internal constructor(
         }
 
         if (characteristicUuid != incomingCharacteristicUuid) {
+            safeLogger("GATT_SERVER_WRITE_REJECTED reason=UNSUPPORTED_CHAR bytes=${value.size}")
             if (responseNeeded) {
                 gattController.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
             }
             return
         }
         if (preparedWrite || offset != 0) {
+            safeLogger("GATT_SERVER_WRITE_REJECTED reason=INVALID_OFFSET prepared=$preparedWrite offset=$offset")
             if (responseNeeded) {
                 gattController.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
             }
             return
         }
         if (value.isEmpty() || value.size > maxWriteChunkBytes) {
+            safeLogger("GATT_SERVER_WRITE_REJECTED reason=INVALID_LENGTH bytes=${value.size} max=$maxWriteChunkBytes")
             if (responseNeeded) {
                 gattController.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, offset, null)
             }
@@ -533,12 +551,14 @@ class BleGattIncomingReceiver internal constructor(
 
         val peerSession = getOrCreateEphemeralPeerSession(sessionId, device)
             ?: run {
+                safeLogger("GATT_SERVER_WRITE_REJECTED reason=PEER_SESSION_UNAVAILABLE bytes=${value.size}")
                 if (responseNeeded) {
                     gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 }
                 return
             }
 
+        safeLogger("GATT_SERVER_WRITE_RECEIVED bytes=${value.size} responseNeeded=$responseNeeded")
         val payloadCopy = value.copyOf()
         coroutineScope.launch {
             var responseSent = false
@@ -564,17 +584,31 @@ class BleGattIncomingReceiver internal constructor(
                         return@withLock
                     }
 
-                    if (responseNeeded) {
-                        val status = when (outcome) {
-                            is MeshIngressOutcome.AwaitingMoreChunks,
-                            is MeshIngressOutcome.Enqueued,
-                            -> BluetoothGatt.GATT_SUCCESS
+                    val responseStatus = when (outcome) {
+                        is MeshIngressOutcome.AwaitingMoreChunks,
+                        is MeshIngressOutcome.Enqueued,
+                        -> BluetoothGatt.GATT_SUCCESS
 
-                            is MeshIngressOutcome.Rejected,
-                            is MeshIngressOutcome.Failed,
-                            -> BluetoothGatt.GATT_FAILURE
-                        }
-                        gattController.sendResponse(device, requestId, status, 0, null)
+                        is MeshIngressOutcome.Rejected,
+                        is MeshIngressOutcome.Failed,
+                        -> BluetoothGatt.GATT_FAILURE
+                    }
+                    when (outcome) {
+                        is MeshIngressOutcome.AwaitingMoreChunks -> safeLogger(
+                            "GATT_SERVER_REASSEMBLY_PROGRESS received=${outcome.receivedChunks}/${outcome.totalChunks} responseStatus=$responseStatus",
+                        )
+                        is MeshIngressOutcome.Enqueued -> safeLogger(
+                            "GATT_SERVER_INGRESS_ENQUEUED messageId=${outcome.envelope.messageId} responseStatus=$responseStatus",
+                        )
+                        is MeshIngressOutcome.Rejected -> safeLogger(
+                            "GATT_SERVER_INGRESS_REJECTED stage=${outcome.stage} responseStatus=$responseStatus",
+                        )
+                        is MeshIngressOutcome.Failed -> safeLogger(
+                            "GATT_SERVER_INGRESS_FAILED stage=${outcome.stage} responseStatus=$responseStatus",
+                        )
+                    }
+                    if (responseNeeded) {
+                        gattController.sendResponse(device, requestId, responseStatus, 0, null)
                         responseSent = true
                     }
                     val listener = synchronized(lock) {
@@ -584,10 +618,12 @@ class BleGattIncomingReceiver internal constructor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                safeLogger("GATT_SERVER_WRITE_EXCEPTION type=${ex.javaClass.simpleName}")
                 // Ensure the remote GATT client receives failure rather than timing out.
             } finally {
                 if (responseNeeded && !responseSent) {
+                    safeLogger("GATT_SERVER_RESPONSE_FALLBACK status=${BluetoothGatt.GATT_FAILURE}")
                     gattController.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 }
             }
@@ -635,5 +671,6 @@ class BleGattIncomingReceiver internal constructor(
 
     companion object {
         const val DEFAULT_MAX_WRITE_CHUNK_BYTES: Int = 512
+        private const val BLE_LOG_TAG: String = "RESQNET_BLE"
     }
 }
