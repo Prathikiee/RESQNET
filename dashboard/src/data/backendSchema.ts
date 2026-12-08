@@ -262,12 +262,21 @@ function parseAlert(raw: unknown): SosAlert {
     securityMetadata,
   );
   const incidentId = readOptionalNonBlankString(raw.incidentId ?? raw.incident_id);
+  const senderDeviceId = readOptionalNonBlankString(
+    raw.senderDeviceId ??
+      raw.sender_device_id ??
+      raw.senderId ??
+      raw.sender_id ??
+      raw.deviceId ??
+      raw.device_id,
+  );
   const acknowledgedAt = readOptionalNonBlankString(raw.acknowledgedAt ?? raw.acknowledged_at);
   const acknowledgedBy = readOptionalNonBlankString(raw.acknowledgedBy ?? raw.acknowledged_by);
   const acknowledgementNote = readOptionalNonBlankString(raw.acknowledgementNote ?? raw.acknowledgement_note);
   return {
     id,
     ...(incidentId ? { incidentId } : {}),
+    ...(senderDeviceId ? { senderDeviceId } : {}),
     type,
     ...(description ? { description } : {}),
     location,
@@ -521,6 +530,13 @@ export function parseSplitContractOverview(
       return parseAlert({
         id,
         incidentId: item.incident_id,
+        senderDeviceId:
+          item.senderDeviceId ??
+          item.sender_device_id ??
+          item.senderId ??
+          item.sender_id ??
+          item.deviceId ??
+          item.device_id,
         type,
         description: item.description,
         location: loc.display,

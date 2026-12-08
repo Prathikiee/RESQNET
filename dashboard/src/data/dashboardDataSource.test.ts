@@ -11,6 +11,11 @@ import {
   resolveConfiguredDashboardDataSource,
 } from "./dashboardDataSource";
 import { demoDashboardData } from "./demoData";
+import {
+  buildOpenStreetMapUrl,
+  formatCoordinatePair,
+  hasValidGpsCoordinates,
+} from "../utils/coordinates";
 
 describe("dashboardDataSource", () => {
   it("returns the configured demo dashboard data when no API base URL is set", async () => {
@@ -350,5 +355,115 @@ describe("dashboardDataSource", () => {
 
     const invalidEnvSource = resolveConfiguredDashboardDataSource("https://user:pass@bad.example");
     await expect(invalidEnvSource.getDashboardData()).rejects.toThrow(/credentials/i);
+  });
+
+  it("parses optional sender/device identifier aliases without breaking payloads missing them", () => {
+    const parsed = parseBackendDashboardPayload({
+      alerts: [
+        {
+          id: "m-sender-1",
+          sender_id: "android-sender-01",
+          type: "Medical",
+          location: "Zone A",
+          time: "2026-12-08T09:00:00Z",
+          priority: "Critical",
+        },
+        {
+          id: "m-device-2",
+          deviceId: "dev-pixel-7",
+          type: "Fire",
+          location: "Zone B",
+          time: "2026-12-08T09:02:00Z",
+          priority: "High",
+        },
+        {
+          id: "m-none-3",
+          senderId: "   ",
+          type: "Flood",
+          location: "Zone C",
+          time: "2026-12-08T09:03:00Z",
+          priority: "Medium",
+        },
+      ],
+      networkNodes: [],
+      gatewayStatus: null,
+      securityFeedStatus: "connected",
+      securityEvents: [],
+    });
+
+    expect(parsed.alerts[0]?.senderDeviceId).toBe("android-sender-01");
+    expect(parsed.alerts[1]?.senderDeviceId).toBe("dev-pixel-7");
+    expect(parsed.alerts[2]?.senderDeviceId).toBeUndefined();
+
+    const split = parseSplitContractOverview(
+      {
+        items: [
+          {
+            incident_id: "inc-dev-1",
+            message_id: "msg-dev-1",
+            device_id: "vivo-field-9",
+            received_at: "2026-12-08T09:05:00Z",
+            category: "Medical",
+            priority: "Critical",
+            location: { status: "LOCATION_UNAVAILABLE" },
+          },
+        ],
+      },
+      { items: [] },
+      { items: [] },
+    );
+    expect(split.alerts[0]?.senderDeviceId).toBe("vivo-field-9");
+  });
+
+  it("validates finite GPS coordinates strictly and builds OpenStreetMap URLs only for valid positions", () => {
+    const valid = {
+      status: "LOCATION_AVAILABLE" as const,
+      latitude: 12.9716,
+      longitude: 77.5946,
+    };
+    expect(hasValidGpsCoordinates(valid)).toBe(true);
+    expect(formatCoordinatePair(valid)).toBe("12.9716, 77.5946");
+    expect(buildOpenStreetMapUrl(valid)).toBe(
+      "https://www.openstreetmap.org/?mlat=12.9716&mlon=77.5946#map=16/12.9716/77.5946",
+    );
+
+    expect(hasValidGpsCoordinates(undefined)).toBe(false);
+    expect(hasValidGpsCoordinates({ status: "LOCATION_UNAVAILABLE" })).toBe(false);
+    expect(
+      hasValidGpsCoordinates({
+        status: "LOCATION_AVAILABLE",
+        latitude: Number.NaN,
+        longitude: 77.5946,
+      }),
+    ).toBe(false);
+    expect(
+      hasValidGpsCoordinates({
+        status: "LOCATION_AVAILABLE",
+        latitude: 12.9716,
+        longitude: Number.POSITIVE_INFINITY,
+      }),
+    ).toBe(false);
+    expect(
+      hasValidGpsCoordinates({
+        status: "LOCATION_AVAILABLE",
+        latitude: 91,
+        longitude: 77.5946,
+      }),
+    ).toBe(false);
+    expect(
+      hasValidGpsCoordinates({
+        status: "LOCATION_AVAILABLE",
+        latitude: 12.9716,
+        longitude: -181,
+      }),
+    ).toBe(false);
+    expect(
+      hasValidGpsCoordinates({
+        status: "LOCATION_AVAILABLE",
+        latitude: "12.9716" as unknown as number,
+        longitude: null as unknown as number,
+      }),
+    ).toBe(false);
+    expect(buildOpenStreetMapUrl({ status: "LOCATION_UNAVAILABLE" })).toBeNull();
   });
 });

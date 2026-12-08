@@ -826,4 +826,352 @@ describe("RESQNET dashboard", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("inspects full SOS incident details in Dispatch Workspace and handles missing optional fields as Not available", async () => {
+    const user = userEvent.setup();
+    await renderDashboard(
+      backendData({
+        alerts: [
+          {
+            id: "MSG-FULL-1",
+            incidentId: "INC-FULL-001",
+            senderDeviceId: "vivo-node-2355i",
+            type: "Medical emergency",
+            description: "Cardiac distress reported inside shelter sector 4.",
+            location: "Sector 4 Shelter, Mangalore",
+            locationDetails: {
+              status: "LOCATION_AVAILABLE",
+              latitude: 12.9141,
+              longitude: 74.856,
+              accuracyMeters: 5,
+            },
+            time: "2026-12-08T10:00:00Z",
+            priority: "Critical",
+            deliveryState: "DELIVERED_TO_DASHBOARD",
+            batteryLevelPercent: 64,
+            verificationStatus: "Verified",
+          },
+          {
+            id: "MSG-SPARSE-2",
+            type: "Road blockage",
+            location: "Location unavailable",
+            time: "2026-12-08T10:05:00Z",
+            priority: "High",
+          },
+        ],
+      }),
+    );
+
+    const detailPanel = screen.getByRole("region", { name: "Incident details" });
+    expect(within(detailPanel).getByText("No incident selected")).toBeInTheDocument();
+
+    const firstRowTrigger = screen.getByRole("button", { name: /Medical emergency/ });
+    await user.click(firstRowTrigger);
+
+    expect(firstRowTrigger.closest("li")).toHaveClass("selected");
+    expect(firstRowTrigger).toHaveAttribute("aria-pressed", "true");
+    expect(within(detailPanel).getByText("INC-FULL-001")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("Cardiac distress reported inside shelter sector 4.")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("12.914100")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("74.856000")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("Sector 4 Shelter, Mangalore")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("2026-12-08T10:00:00Z")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("DELIVERED_TO_DASHBOARD")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("vivo-node-2355i")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("64%")).toBeInTheDocument();
+    expect(within(detailPanel).getByText("Verified")).toBeInTheDocument();
+    expect(within(detailPanel).getByRole("button", { name: "Open in OpenStreetMap" })).toBeEnabled();
+    expect(within(detailPanel).getByRole("button", { name: "Copy coordinates" })).toBeEnabled();
+
+    const secondRowTrigger = screen.getByRole("button", { name: /Road blockage/ });
+    await user.click(secondRowTrigger);
+
+    expect(secondRowTrigger.closest("li")).toHaveClass("selected");
+    expect(firstRowTrigger.closest("li")).not.toHaveClass("selected");
+    expect(within(detailPanel).getByText("MSG-SPARSE-2", { selector: ".detail-fields strong" })).toBeInTheDocument();
+    expect(within(detailPanel).getAllByText("Not available").length).toBeGreaterThanOrEqual(7);
+    expect(within(detailPanel).getByRole("button", { name: "Open in OpenStreetMap" })).toBeDisabled();
+    expect(within(detailPanel).getByRole("button", { name: "Copy coordinates" })).toBeDisabled();
+  });
+
+  it("supports copy-coordinates and OpenStreetMap navigation only for validated coordinates", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+
+    try {
+      await renderDashboard(
+        backendData({
+          alerts: [
+            {
+              id: "GPS-VALID-1",
+              incidentId: "INC-GPS-1",
+              type: "Medical emergency",
+              location: "12.9716, 77.5946",
+              locationDetails: {
+                status: "LOCATION_AVAILABLE",
+                latitude: 12.9716,
+                longitude: 77.5946,
+              },
+              time: "2026-12-08T10:15:00Z",
+              priority: "Critical",
+            },
+            {
+              id: "GPS-INVALID-2",
+              type: "Landslide",
+              location: "Unverified string",
+              locationDetails: {
+                status: "LOCATION_AVAILABLE",
+                latitude: 120,
+                longitude: Number.NaN,
+              },
+              time: "2026-12-08T10:16:00Z",
+              priority: "Medium",
+            },
+          ],
+        }),
+      );
+
+      const mapPanel = screen.getByRole("article", { name: "Incident map" });
+      expect(mapPanel.querySelectorAll(".leaflet-marker-icon")).toHaveLength(1);
+
+      await user.click(screen.getByRole("button", { name: /Medical emergency/ }));
+      const detailPanel = screen.getByRole("region", { name: "Incident details" });
+
+      await user.click(within(detailPanel).getByRole("button", { name: "Copy coordinates" }));
+      expect(writeText).toHaveBeenCalledWith("12.9716, 77.5946");
+      expect(within(detailPanel).getByText("Copied coordinates: 12.9716, 77.5946")).toBeInTheDocument();
+
+      await user.click(within(detailPanel).getByRole("button", { name: "Open in OpenStreetMap" }));
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://www.openstreetmap.org/?mlat=12.9716&mlon=77.5946#map=16/12.9716/77.5946",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      await user.click(screen.getByRole("button", { name: /Landslide/ }));
+      expect(within(detailPanel).getByRole("button", { name: "Open in OpenStreetMap" })).toBeDisabled();
+      expect(within(detailPanel).getByRole("button", { name: "Copy coordinates" })).toBeDisabled();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("renders interactive priority markers, legend, zoom controls, filter independence, and marker-to-queue sync", async () => {
+    const user = userEvent.setup();
+    await renderDashboard(
+      backendData({
+        alerts: [
+          {
+            id: "MAP-CRIT-1",
+            incidentId: "INC-MAP-1",
+            type: "Structural collapse",
+            description: "Bridge pier damaged near riverfront",
+            location: "12.9716, 77.5946",
+            locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.9716, longitude: 77.5946 },
+            time: "2026-12-08T10:20:00Z",
+            priority: "Critical",
+          },
+          {
+            id: "MAP-HIGH-2",
+            incidentId: "INC-MAP-2",
+            type: "Power outage",
+            description: "Substation feeder tripped",
+            location: "12.9810, 77.6050",
+            locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.981, longitude: 77.605 },
+            time: "2026-12-08T10:21:00Z",
+            priority: "High",
+          },
+          {
+            id: "MAP-MED-3",
+            incidentId: "INC-MAP-3",
+            type: "Supply request",
+            description: "Clean water packets needed at school camp",
+            location: "12.9610, 77.5840",
+            locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.961, longitude: 77.584 },
+            time: "2026-12-08T10:22:00Z",
+            priority: "Medium",
+          },
+          {
+            id: "MAP-NOGPS-4",
+            type: "Offline check-in",
+            location: "Location unavailable",
+            time: "2026-12-08T10:23:00Z",
+            priority: "High",
+          },
+        ],
+      }),
+    );
+
+    const mapPanel = screen.getByRole("article", { name: "Incident map" });
+    expect(within(mapPanel).getByText("3 MAPPED")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".incident-marker--critical")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".incident-marker--high")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".incident-marker--medium")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".leaflet-control-zoom-in")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".leaflet-control-zoom-out")).toBeInTheDocument();
+
+    const legend = within(mapPanel).getByLabelText("Map marker priority legend");
+    expect(within(legend).getByText("Critical")).toBeInTheDocument();
+    expect(within(legend).getByText("High")).toBeInTheDocument();
+    expect(within(legend).getByText("Medium")).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Filter by priority"), "High");
+    expect(screen.queryByRole("button", { name: /Structural collapse/ })).not.toBeInTheDocument();
+    expect(mapPanel.querySelectorAll(".leaflet-marker-icon")).toHaveLength(3);
+
+    await user.selectOptions(screen.getByLabelText("Filter by priority"), "All");
+    const highMarker = mapPanel.querySelector('[title*="INC-MAP-2"]') as HTMLElement;
+    expect(highMarker).toBeTruthy();
+    await user.click(highMarker);
+
+    expect(screen.getByRole("button", { name: /Power outage/ }).closest("li")).toHaveClass("selected");
+    const detailPanel = screen.getByRole("region", { name: "Incident details" });
+    expect(within(detailPanel).getByText("INC-MAP-2")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".leaflet-popup")).toHaveTextContent("Incident ID: INC-MAP-2");
+    expect(mapPanel.querySelector(".leaflet-popup")).toHaveTextContent("Description: Substation feeder tripped");
+    expect(mapPanel.querySelector(".leaflet-popup")).toHaveTextContent("Priority: High");
+
+    await user.click(screen.getByRole("button", { name: /Supply request/ }));
+    expect(within(detailPanel).getByText("INC-MAP-3")).toBeInTheDocument();
+    expect(mapPanel.querySelector(".incident-marker--medium.is-selected")).toBeInTheDocument();
+  });
+
+  it("keeps selection across Gateway refresh when present and clears safely when removed", async () => {
+    const user = userEvent.setup();
+    let pollStage = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      pollStage += 1;
+      const alerts =
+        pollStage <= 2
+          ? [
+              {
+                id: "REF-1",
+                incidentId: "INC-REF-1",
+                type: "Medical emergency",
+                location: "12.9716, 77.5946",
+                locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.9716, longitude: 77.5946 },
+                time: "2026-12-08T10:30:00Z",
+                priority: "Critical",
+              },
+              ...(pollStage === 2
+                ? [
+                    {
+                      id: "REF-2",
+                      incidentId: "INC-REF-2",
+                      type: "Fire",
+                      location: "12.9800, 77.6000",
+                      locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.98, longitude: 77.6 },
+                      time: "2026-12-08T10:31:00Z",
+                      priority: "High",
+                    },
+                  ]
+                : []),
+            ]
+          : [
+              {
+                id: "REF-2",
+                incidentId: "INC-REF-2",
+                type: "Fire",
+                location: "12.9800, 77.6000",
+                locationDetails: { status: "LOCATION_AVAILABLE", latitude: 12.98, longitude: 77.6 },
+                time: "2026-12-08T10:31:00Z",
+                priority: "High",
+              },
+            ];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          alerts,
+          networkNodes: [],
+          gatewayStatus: { connectionState: "Connected", detail: "Online" },
+          securityFeedStatus: "connected",
+          securityEvents: [],
+        }),
+      } as Response;
+    });
+
+    try {
+      await renderDashboard(demoDashboardData);
+      await user.type(screen.getByLabelText("Gateway API URL"), "http://127.0.0.1:8080");
+      await user.click(screen.getByRole("button", { name: "Connect Gateway" }));
+
+      const detailPanel = screen.getByRole("region", { name: "Incident details" });
+      await user.click(await screen.findByRole("button", { name: /Medical emergency/ }));
+      expect(within(detailPanel).getByText("INC-REF-1")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(await screen.findByRole("button", { name: /Fire/ })).toBeInTheDocument();
+      expect(within(detailPanel).getByText("INC-REF-1")).toBeInTheDocument();
+      expect(screen.getByRole("article", { name: "Incident map" }).querySelectorAll(".leaflet-marker-icon")).toHaveLength(2);
+
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(await within(detailPanel).findByText("No incident selected")).toBeInTheDocument();
+      expect(screen.getByRole("article", { name: "Incident map" }).querySelectorAll(".leaflet-marker-icon")).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("shows No verified incident locations available for unlocated datasets and handles missing clipboard API safely", async () => {
+    const user = userEvent.setup();
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      const longIncidentId = `INC-${"LONG1234-".repeat(10)}`;
+      const longSenderId = `device-${"alpha-node-".repeat(8)}`;
+      await renderDashboard(demoDashboardData);
+      const mapPanel = screen.getByRole("article", { name: "Incident map" });
+      expect(within(mapPanel).getByText("No verified incident locations available.")).toBeInTheDocument();
+      expect(mapPanel.querySelectorAll(".leaflet-marker-icon")).toHaveLength(0);
+
+      await renderDashboard(
+        backendData({
+          alerts: [
+            {
+              id: "CB-UNAVAIL-1",
+              incidentId: longIncidentId,
+              senderDeviceId: longSenderId,
+              type: "Medical emergency",
+              description: "Long description ".repeat(15).trim(),
+              location: "Location unavailable",
+              locationDetails: {
+                status: "LOCATION_AVAILABLE",
+                latitude: 12.9141,
+                longitude: 74.856,
+              },
+              time: "2026-12-08T10:45:00Z",
+              priority: "Critical",
+            },
+          ],
+        }),
+      );
+
+      const triggers = screen.getAllByRole("button", { name: /Medical emergency/ });
+      await user.click(triggers[triggers.length - 1]);
+      const detailPanels = screen.getAllByRole("region", { name: "Incident details" });
+      const activeDetail = detailPanels[detailPanels.length - 1];
+
+      expect(within(activeDetail).getByText(longIncidentId)).toBeInTheDocument();
+      expect(within(activeDetail).getByText(longSenderId)).toBeInTheDocument();
+      await user.click(within(activeDetail).getByRole("button", { name: "Copy coordinates" }));
+      expect(
+        within(activeDetail).getByText("Clipboard API is unavailable in this browser."),
+      ).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
 });

@@ -52,6 +52,7 @@ export interface AlertLocationDetails {
 export interface SosAlert {
   id: string;
   incidentId?: string;
+  senderDeviceId?: string;
   type: string;
   description?: string;
   location: string;

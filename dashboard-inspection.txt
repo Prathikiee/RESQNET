@@ -1,0 +1,3174 @@
+﻿
+========== src\App.tsx ==========
+
+
+import { useCallback, useEffect, useState } from "react";
+import "./App.css";
+import {
+  createHttpDashboardDataSource,
+  normalizeValidatedGatewayUrl,
+  readConfiguredEnvApiBaseUrl,
+  readConfiguredPollIntervalMs,
+  readStoredGatewayUrl,
+  writeStoredGatewayUrl,
+} from "./data/backendSchema";
+import { dashboardDataSource } from "./data/dashboardDataSource";
+import type {
+  AlertPriority,
+  DashboardData,
+} from "./types/dashboard";
+
+function readInitialGatewayUrl(): string | null {
+  if (typeof window !== "undefined") {
+    const param = new URLSearchParams(window.location.search).get("gateway");
+    if (param && param.trim().length > 0) {
+      try {
+        return normalizeValidatedGatewayUrl(param);
+      } catch {
+        return param.trim();
+      }
+    }
+    const stored = readStoredGatewayUrl();
+    if (stored) {
+      return stored;
+    }
+  }
+  return readConfiguredEnvApiBaseUrl();
+}
+
+function projectCoordinatesToPlot(
+  points: Array<{ id: string; label: string; latitude: number; longitude: number }>,
+): Array<{ id: string; label: string; x: number; y: number }> {
+  if (points.length === 0) return [];
+  const lats = points.map((p) => p.latitude);
+  const lons = points.map((p) => p.longitude);
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const minLon = Math.min(...lons);
+  const maxLon = Math.max(...lons);
+  const latSpan = maxLat - minLat;
+  const lonSpan = maxLon - minLon;
+  return points.map((p) => ({
+    id: p.id,
+    label: p.label,
+    x: lonSpan === 0 ? 180 : 28 + ((p.longitude - minLon) / lonSpan) * 304,
+    y: latSpan === 0 ? 90 : 152 - ((p.latitude - minLat) / latSpan) * 124,
+  }));
+}
+
+function App() {
+  const [runtimeGatewayUrl, setRuntimeGatewayUrl] = useState<string | null>(
+    readInitialGatewayUrl,
+  );
+  const [gatewayUrlInput, setGatewayUrlInput] = useState<string>(
+    () => readInitialGatewayUrl() ?? "",
+  );
+  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
+  const [alerts, setAlerts] = useState<DashboardData["alerts"]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<AlertPriority | "All">("All");
+  const [dismissedAlertMessage, setDismissedAlertMessage] = useState("");
+  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+  const [ackFeedback, setAckFeedback] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const resolveActiveSource = useCallback(
+    () =>
+      runtimeGatewayUrl
+        ? createHttpDashboardDataSource(runtimeGatewayUrl)
+        : dashboardDataSource,
+    [runtimeGatewayUrl],
+  );
+
+  const triggerLoad = useCallback(async () => {
+    const activeSource = resolveActiveSource();
+    const data = await activeSource.getDashboardData();
+    setDashboardData(data);
+    setAlerts(data.alerts);
+    setLoadError(null);
+  }, [resolveActiveSource]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const runFetch = async () => {
+      try {
+        const activeSource = runtimeGatewayUrl
+          ? createHttpDashboardDataSource(runtimeGatewayUrl)
+          : dashboardDataSource;
+        const data = await activeSource.getDashboardData();
+        if (!cancelled) {
+          setDashboardData(data);
+          setAlerts(data.alerts);
+          setLoadError(null);
+        }
+      } catch (error: unknown) {
+        if (!cancelled) {
+          setDashboardData(null);
+          setAlerts([]);
+          setLoadError(
+            error instanceof Error ? error.message : "Unable to load dashboard data.",
+          );
+        }
+      }
+    };
+
+    void runFetch();
+
+    const envApiConfigured = Boolean(readConfiguredEnvApiBaseUrl());
+    const shouldPoll = Boolean(runtimeGatewayUrl) || envApiConfigured;
+    if (!shouldPoll) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const pollIntervalMs = readConfiguredPollIntervalMs();
+    const timerId = window.setInterval(() => {
+      void runFetch();
+    }, pollIntervalMs);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timerId);
+    };
+  }, [runtimeGatewayUrl, refreshTick]);
+
+  function handleConnectGateway(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = gatewayUrlInput.trim();
+    if (!trimmed) {
+      setLoadError("Enter a valid http:// or https:// RESQNET Gateway URL.");
+      return;
+    }
+    let normalized = trimmed;
+    try {
+      createHttpDashboardDataSource(trimmed);
+      normalized = normalizeValidatedGatewayUrl(trimmed) ?? trimmed;
+    } catch (error: unknown) {
+      setDashboardData(null);
+      setAlerts([]);
+      setLoadError(
+        error instanceof Error ? error.message : "Configured RESQNET API base URL is invalid.",
+      );
+      return;
+    }
+    writeStoredGatewayUrl(normalized);
+    setDashboardData(null);
+    setAlerts([]);
+    setLoadError(null);
+    setRuntimeGatewayUrl(normalized);
+    setGatewayUrlInput(normalized);
+    setRefreshTick((t) => t + 1);
+  }
+
+  function handleDisconnectToDemo() {
+    writeStoredGatewayUrl(null);
+    const defaultEnvUrl = readConfiguredEnvApiBaseUrl();
+    setDashboardData(null);
+    setAlerts([]);
+    setLoadError(null);
+    setRuntimeGatewayUrl(defaultEnvUrl);
+    setGatewayUrlInput(defaultEnvUrl ?? "");
+    setRefreshTick((t) => t + 1);
+  }
+
+  async function handleAcknowledgeLiveAlert(id: string) {
+    const activeSource = resolveActiveSource();
+    if (!activeSource.acknowledgeAlert) {
+      setAckFeedback("Connected data source does not support incident acknowledgement.");
+      return;
+    }
+    setAcknowledgingId(id);
+    setAckFeedback(null);
+    try {
+      const ack = await activeSource.acknowledgeAlert(id);
+      setAckFeedback(
+        `Acknowledged ${ack.messageId} (${ack.acknowledgementId}) at ${ack.acknowledgedAt}.`,
+      );
+      await triggerLoad();
+    } catch (error: unknown) {
+      setAckFeedback(
+        error instanceof Error ? error.message : "Failed to acknowledge SOS incident.",
+      );
+    } finally {
+      setAcknowledgingId(null);
+    }
+  }
+
+  const liveLocatedAlerts =
+    dashboardData?.source === "backend"
+      ? alerts.filter(
+          (alert) =>
+            alert.locationDetails?.status === "LOCATION_AVAILABLE" &&
+            typeof alert.locationDetails.latitude === "number" &&
+            typeof alert.locationDetails.longitude === "number",
+        )
+      : [];
+  const plottedCoordinates = projectCoordinatesToPlot(
+    liveLocatedAlerts.map((alert) => ({
+      id: alert.id,
+      label: alert.type,
+      latitude: alert.locationDetails!.latitude!,
+      longitude: alert.locationDetails!.longitude!,
+    })),
+  );
+
+  const visibleAlerts =
+    filter === "All"
+      ? alerts
+      : alerts.filter((alert) => alert.priority === filter);
+  const securityFeedStatusLabels = {
+    connected: "Feed connected",
+    "not-connected": "Feed not connected",
+    unknown: "Feed status unknown",
+  };
+  const securityFeedStatus = dashboardData
+    ? securityFeedStatusLabels[dashboardData.securityFeedStatus]
+    : loadError
+      ? "Feed unavailable"
+      : "Checking feed";
+  const securityEmptyState = loadError
+    ? {
+        variant: "error",
+        icon: "!",
+        title: "Security event data unavailable",
+        detail: "Dashboard data could not be loaded. Security events are unavailable.",
+      }
+    : !dashboardData
+      ? {
+          variant: "loading",
+          icon: "â€¦",
+          title: "Checking security feed",
+          detail: "Waiting for the dashboard data source; event availability is not yet known.",
+        }
+      : dashboardData.securityFeedStatus === "connected"
+        ? {
+            variant: "connected",
+            icon: "âœ“",
+            title: "Security feed connected; no events reported",
+            detail: "No security events were reported by the connected feed.",
+          }
+        : dashboardData.securityFeedStatus === "not-connected"
+          ? {
+              variant: dashboardData.source === "demo" ? "demo" : "not-connected",
+              icon: "!",
+              title: dashboardData.source === "demo"
+                ? "Demo data; no live security feed connected"
+                : "Security feed not connected",
+              detail: dashboardData.source === "demo"
+                ? "This demo contains no security events and has no live feed."
+                : "No security events are available while the feed is not connected.",
+            }
+          : {
+              variant: "unknown",
+              icon: "?",
+              title: "Security feed status unknown",
+              detail: "The feed status is unknown; event availability cannot be confirmed.",
+            };
+  const securityBadgeState = loadError
+    ? "error"
+    : dashboardData
+      ? dashboardData.securityFeedStatus
+      : "loading";
+  const securityAnnouncement = dashboardData
+    ? `${dashboardData.source === "demo" ? "Demo data. " : ""}${securityFeedStatus}. ${
+        dashboardData.securityEvents.length
+          ? `${dashboardData.securityEvents.length} security event${dashboardData.securityEvents.length === 1 ? "" : "s"} supplied.`
+          : securityEmptyState.title
+      }`
+    : loadError
+      ? "Feed unavailable. Security event data unavailable."
+      : "Checking feed. Security event status is loading.";
+
+  function dismissDemoAlert(id: string, type: string) {
+    setAlerts((current) =>
+      current.filter((alert) => alert.id !== id),
+    );
+    setDismissedAlertMessage(
+      `Demo alert ${id} (${type}) was dismissed from this temporary view.`,
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-icon">R</div>
+          <div>
+            <h1>RESQNET</h1>
+            <span>EMERGENCY NETWORK</span>
+          </div>
+        </div>
+
+        <div className="sidebar-label">COMMAND CENTER</div>
+
+        <nav className="navigation">
+          <a className="nav-link active" href="#overview">â–¦ Overview</a>
+          <a className="nav-link" href="#alerts">âš  SOS Alerts</a>
+          <a className="nav-link" href="#nodes">â—‰ Network Nodes</a>
+          <a className="nav-link" href="#map">âŒ– Incident Map</a>
+          <a className="nav-link" href="#security">â¬¡ Security Events</a>
+        </nav>
+
+        <div className="sidebar-footer">
+          <span className="status-dot green" />
+          <div>
+            <strong>Local dashboard</strong>
+            <small>
+              {dashboardData?.source === "demo"
+                ? "Demo mode Â· Not connected"
+                : dashboardData?.source === "backend" &&
+                    dashboardData.gatewayStatus?.connectionState === "Connected"
+                  ? "Live Gateway Â· Connected"
+                  : "Dashboard data source"}
+            </small>
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <header className="topbar">
+          <div>
+            <span className="eyebrow">RESQNET / OPERATIONS</span>
+            <h2>Emergency Command Center</h2>
+          </div>
+          <div className="topbar-controls">
+            <form
+              className="gateway-connect-form"
+              onSubmit={handleConnectGateway}
+            >
+              <label className="visually-hidden" htmlFor="gateway-url-input">
+                Gateway API URL
+              </label>
+              <input
+                id="gateway-url-input"
+                className="gateway-url-input"
+                type="text"
+                inputMode="url"
+                placeholder="http://127.0.0.1:8080"
+                value={gatewayUrlInput}
+                onChange={(event) => setGatewayUrlInput(event.target.value)}
+              />
+              <button className="gateway-control-btn" type="submit">
+                Connect Gateway
+              </button>
+              {runtimeGatewayUrl && (
+                <>
+                  <button
+                    className="gateway-control-btn secondary"
+                    type="button"
+                    onClick={() => void triggerLoad()}
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    className="gateway-control-btn secondary"
+                    type="button"
+                    onClick={handleDisconnectToDemo}
+                  >
+                    Use Demo Data
+                  </button>
+                </>
+              )}
+            </form>
+            <div className="system-status">
+              <span className="status-dot green" />
+              {runtimeGatewayUrl
+                ? `Live Gateway Â· ${runtimeGatewayUrl}${
+                    dashboardData?.serverTime ? ` Â· Synced ${dashboardData.serverTime}` : ""
+                  }`
+                : dashboardData?.source === "backend" && dashboardData.serverTime
+                  ? `Live Backend Â· Synced ${dashboardData.serverTime}`
+                  : "UI running locally"}
+            </div>
+          </div>
+        </header>
+
+        <section className="welcome" id="overview">
+          <div>
+            <span className="eyebrow light">OFFLINE EMERGENCY RESPONSE</span>
+            <h2>Every alert matters.</h2>
+            <p>
+              Monitor SOS reports, network readiness and security events
+              from one command center.
+            </p>
+          </div>
+          <div className="welcome-symbol" aria-hidden="true">âŒ</div>
+        </section>
+
+        <section className="metrics-grid" aria-label="Dashboard summary">
+          <article className="metric-card">
+            <span className="metric-label">SOS ALERTS</span>
+            <strong>{alerts.length.toString().padStart(2, "0")}</strong>
+            <span className="metric-note">
+              {dashboardData?.source === "demo"
+                ? "Sample dashboard records"
+                : "Alert records supplied"}
+            </span>
+          </article>
+
+          <article className="metric-card">
+            <span className="metric-label">NETWORK NODES</span>
+            <strong>{dashboardData?.networkNodes.length || "â€”"}</strong>
+            <span className="metric-note">
+              {dashboardData?.networkNodes.length
+                ? "Node records supplied"
+                : "Awaiting real node data"}
+            </span>
+          </article>
+
+          <article
+            className="metric-card gateway-card"
+            aria-labelledby="gateway-status-label"
+          >
+            <span className="metric-label" id="gateway-status-label">
+              GATEWAY STATUS
+            </span>
+            <strong
+              className={`gateway-state gateway-state--${dashboardData?.gatewayStatus?.connectionState
+                .toLowerCase()
+                .replace(" ", "-") ?? "empty"}`}
+            >
+              <span className="gateway-state-dot" aria-hidden="true" />
+              {dashboardData?.gatewayStatus?.connectionState ?? "â€”"}
+            </strong>
+            <span className="metric-note gateway-detail">
+              {dashboardData?.gatewayStatus?.detail ?? "Awaiting gateway data"}
+            </span>
+          </article>
+
+          <article className="metric-card">
+            <span className="metric-label">SECURITY EVENTS</span>
+            <strong>{dashboardData?.securityEvents.length ?? "â€”"}</strong>
+            <span className="metric-note">
+              {dashboardData?.securityEvents.length
+                ? "Security event records supplied"
+                : "Awaiting security event data"}
+            </span>
+          </article>
+        </section>
+
+        <section
+          className="panel nodes-panel"
+          id="nodes"
+          aria-labelledby="nodes-title"
+        >
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">NETWORK OVERVIEW</span>
+              <h3 id="nodes-title">Network nodes</h3>
+              <p className="nodes-intro">
+                Node records supplied by the RESQNET data source.
+              </p>
+            </div>
+            {(dashboardData?.dtnTelemetry || dashboardData?.trustSummary) && (
+              <div className="telemetry-badges" aria-label="DTN Queue & Trust Summary">
+                {dashboardData.dtnTelemetry && (
+                  <span className="security-chip">
+                    DTN Queue: Pending {dashboardData.dtnTelemetry.queuedOffline + dashboardData.dtnTelemetry.transmitting} Â· Forwarded {dashboardData.dtnTelemetry.forwardedToPeer} Â· Delivered {dashboardData.dtnTelemetry.deliveredToGateway} Â· Expired/Failed {dashboardData.dtnTelemetry.expired + dashboardData.dtnTelemetry.failed}
+                  </span>
+                )}
+                {dashboardData.trustSummary && (
+                  <span className="security-chip">
+                    Trust: {dashboardData.trustSummary.mode} Â· Decrypt Ready: {dashboardData.trustSummary.localGatewayDecryptionReady ? "Yes" : "No"}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {dashboardData ? (
+            dashboardData.networkNodes.length > 0 ? (
+              <ul className="nodes-list" aria-label="Network nodes">
+                {dashboardData.networkNodes.map((node) => (
+                  <li className="node-card" key={node.id}>
+                    <h4>{node.name}</h4>
+                    <div className="node-card-details">
+                      <div className="node-id">
+                        <span className="node-field-label">Node ID</span>
+                        <span className="node-field-value">{node.id}</span>
+                      </div>
+                      {node.transport && (
+                        <div className="node-id">
+                          <span className="node-field-label">Transport</span>
+                          <span className="node-field-value">
+                            {node.transport}{node.rssiDbm !== undefined ? ` (${node.rssiDbm} dBm)` : ""}
+                          </span>
+                        </div>
+                      )}
+                      <div className="node-status-row">
+                        <span className="node-field-label">Status</span>
+                        <span
+                          className={`node-status ${node.status.toLowerCase()}`}
+                        >
+                          {node.status}
+                        </span>
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="nodes-empty">
+                <strong>No network nodes available</strong>
+                <p>
+                  Node records will appear here when supplied by the RESQNET
+                  data source.
+                </p>
+              </div>
+            )
+          ) : (
+            <div className="nodes-empty">
+              <strong>
+                {loadError
+                  ? "Network node data unavailable"
+                  : "Loading network node dataâ€¦"}
+              </strong>
+            </div>
+          )}
+          {!dashboardData && (
+            <p className="visually-hidden" role="status" aria-atomic="true">
+              {loadError
+                ? "Network node data unavailable"
+                : "Loading network node dataâ€¦"}
+            </p>
+          )}
+        </section>
+
+        <section className="content-grid">
+          <article
+            className="panel alerts-panel"
+            id="alerts"
+            aria-labelledby="alerts-title"
+          >
+            <div className="panel-heading">
+              <div>
+                <span className="eyebrow">INCIDENT MANAGEMENT</span>
+                <h3 id="alerts-title">Incoming SOS alerts</h3>
+              </div>
+              {dashboardData?.source === "demo" && (
+                <span className="demo-badge">DEMO DATA</span>
+              )}
+            </div>
+
+            <div className="filter-row">
+              <label htmlFor="priority-filter">Filter by priority</label>
+              <select
+                id="priority-filter"
+                value={filter}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setFilter(
+                    value === "Critical" ||
+                      value === "High" ||
+                      value === "Medium"
+                      ? value
+                      : "All",
+                  );
+                }}
+              >
+                <option value="All">All priorities</option>
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+              </select>
+            </div>
+
+            <ul className="alert-list">
+              {visibleAlerts.map((alert) => (
+                <li className="alert-row" key={alert.id}>
+                  <span className="alert-marker" aria-hidden="true">!</span>
+                  <div className="alert-details">
+                    <strong>{alert.type}</strong>
+                    {alert.description && (
+                      <p className="alert-description">{alert.description}</p>
+                    )}
+                    <div className="alert-metadata">
+                      <span className="alert-id">{alert.id}</span>
+                      <span className="alert-location">{alert.location}</span>
+                      {alert.batteryLevelPercent !== undefined && (
+                        <span className="alert-battery">
+                          Battery {alert.batteryLevelPercent}%
+                        </span>
+                      )}
+                    </div>
+                    <span className="alert-time">{alert.time}</span>
+                    {alert.securityMetadata && (
+                      <div
+                        className="security-breakdown"
+                        aria-label={`Security state for ${alert.id}`}
+                      >
+                        {alert.securityMetadata.signatureState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.signatureState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.senderAuthorizationState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.senderAuthorizationState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.payloadState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.payloadState}
+                          </span>
+                        )}
+                        {alert.securityMetadata.replayState && (
+                          <span className="security-chip">
+                            {alert.securityMetadata.replayState}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="alert-actions">
+                    <span className={`priority ${alert.priority.toLowerCase()}`}>
+                      {alert.priority}
+                    </span>
+                    {alert.verificationStatus && (
+                      <span
+                        className={`verification ${alert.verificationStatus.toLowerCase()}`}
+                      >
+                        {alert.verificationStatus}
+                      </span>
+                    )}
+                    {alert.deliveryState && (
+                      <span className="delivery-badge">
+                        {alert.deliveryState}
+                      </span>
+                    )}
+                    {dashboardData?.source === "backend" && alert.acknowledgedAt && (
+                      <span className="ack-badge">
+                        Acknowledged Â· {alert.acknowledgedBy ?? "Dispatcher"}
+                      </span>
+                    )}
+                    {dashboardData?.source === "backend" &&
+                      !alert.acknowledgedAt &&
+                      (runtimeGatewayUrl || dashboardDataSource.acknowledgeAlert) && (
+                        <button
+                          className="acknowledge-button live-ack-button"
+                          type="button"
+                          disabled={acknowledgingId === alert.id}
+                          aria-label={`Acknowledge SOS alert ${alert.id}`}
+                          onClick={() => void handleAcknowledgeLiveAlert(alert.id)}
+                        >
+                          {acknowledgingId === alert.id ? "Acknowledgingâ€¦" : "Acknowledge SOS"}
+                        </button>
+                      )}
+                    {dashboardData?.source === "demo" && (
+                      <button
+                        className="acknowledge-button"
+                        aria-label={`Dismiss demo alert ${alert.id}: ${alert.type}`}
+                        onClick={() => dismissDemoAlert(alert.id, alert.type)}
+                      >
+                        Dismiss demo
+                      </button>
+                    )}
+                  </div>
+                </li>
+              ))}
+
+              {loadError && <li className="empty-state">{loadError}</li>}
+              {!dashboardData && !loadError && (
+                <li className="empty-state">Loading dashboard dataâ€¦</li>
+              )}
+              {dashboardData && visibleAlerts.length === 0 && (
+                <li className="empty-state">No alerts match this filter.</li>
+              )}
+            </ul>
+
+            <p className="visually-hidden" role="status" aria-atomic="true">
+              {dismissedAlertMessage}
+            </p>
+            {ackFeedback && (
+              <p className="ack-feedback" role="status" aria-live="polite">
+                {ackFeedback}
+              </p>
+            )}
+
+            {dashboardData?.source === "demo" && (
+              <p className="demo-notice">
+                These are illustrative records, not real emergency reports.
+                Dismissing one only changes this temporary screen.
+              </p>
+            )}
+          </article>
+
+          <article
+            className="panel map-panel"
+            id="map"
+            aria-labelledby="map-title"
+          >
+            <div className="panel-heading">
+              <div>
+                <span className="eyebrow">GEOGRAPHIC OVERVIEW</span>
+                <h3 id="map-title">Incident map</h3>
+              </div>
+            </div>
+            {liveLocatedAlerts.length > 0 ? (
+              <div className="live-map-container">
+                <svg
+                  className="live-coordinate-svg"
+                  viewBox="0 0 360 180"
+                  role="img"
+                  aria-label="Verified incident coordinates plot"
+                >
+                  <rect width="360" height="180" rx="10" fill="#eef3ee" />
+                  <line x1="0" y1="90" x2="360" y2="90" stroke="#cdd8cf" strokeDasharray="4 4" />
+                  <line x1="180" y1="0" x2="180" y2="180" stroke="#cdd8cf" strokeDasharray="4 4" />
+                  {plottedCoordinates.map((point) => (
+                    <g key={point.id}>
+                      <circle cx={point.x} cy={point.y} r="7" fill="#c9363f" />
+                      <text x={point.x + 11} y={point.y + 4} fontSize="11" fill="#202a24">
+                        {point.id}
+                      </text>
+                    </g>
+                  ))}
+                </svg>
+                <ul className="live-coordinates-list" aria-label="Live incident coordinates">
+                  {liveLocatedAlerts.map((alert) => (
+                    <li key={alert.id}>
+                      <strong>{alert.id}</strong> ({alert.type}):{" "}
+                      {alert.locationDetails!.latitude!.toFixed(4)},{" "}
+                      {alert.locationDetails!.longitude!.toFixed(4)}
+                      {alert.locationDetails!.accuracyMeters !== undefined
+                        ? ` (Â±${Math.round(alert.locationDetails!.accuracyMeters)}m)`
+                        : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <div className="map-placeholder">
+                <span className="map-cross" aria-hidden="true">âŒ–</span>
+                <strong>Map integration pending</strong>
+                <p>
+                  This map area is a placeholder. Real incident locations are
+                  not currently available.
+                </p>
+                <span className="map-caption">NO LIVE LOCATIONS</span>
+              </div>
+            )}
+          </article>
+        </section>
+
+        <section
+          className="panel security-panel"
+          id="security"
+          aria-labelledby="security-title"
+        >
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">TRUST & VERIFICATION</span>
+              <h3 id="security-title">Security event monitoring</h3>
+            </div>
+            <span
+              className={`waiting-badge security-status-badge security-status-badge--${securityBadgeState}`}
+            >
+              {dashboardData?.source === "demo"
+                ? `Demo data Â· ${securityFeedStatus}`
+                : securityFeedStatus}
+            </span>
+          </div>
+
+          {dashboardData?.securityEvents.length ? (
+            <ul className="security-event-list">
+              {dashboardData.securityEvents.map((event) => (
+                <li key={event.id}>
+                  <div>
+                    <strong>{event.description}</strong>
+                    {(event.severity || event.eventType || event.reasonCode || event.messageId) && (
+                      <div className="security-breakdown">
+                        {event.severity && (
+                          <span className="security-chip">{event.severity}</span>
+                        )}
+                        {event.eventType && (
+                          <span className="security-chip">{event.eventType}</span>
+                        )}
+                        {event.reasonCode && (
+                          <span className="security-chip">{event.reasonCode}</span>
+                        )}
+                        {event.messageId && (
+                          <span className="security-chip">msg:{event.messageId}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <time>{event.time}</time>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className={`security-empty security-empty--${securityEmptyState.variant}`}>
+              <span className="security-icon" aria-hidden="true">
+                {securityEmptyState.icon}
+              </span>
+              <div>
+                <strong>{securityEmptyState.title}</strong>
+                <p>{securityEmptyState.detail}</p>
+              </div>
+            </div>
+          )}
+          <p className="visually-hidden" role="status" aria-atomic="true">
+            {securityAnnouncement}
+          </p>
+        </section>
+
+        <footer className="footer">
+          <span>RESQNET Â· Command & Control</span>
+          <span>Prototype UI Â· Local development</span>
+        </footer>
+      </main>
+    </div>
+  );
+}
+
+export default App;
+
+
+========== src\App.css ==========
+
+
+:root {
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  color: #202a24;
+  background: #f5f6f3;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+button,
+select {
+  font: inherit;
+}
+
+button,
+a,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-shell {
+  min-height: 100vh;
+  min-height: 100svh;
+}
+
+.sidebar {
+  width: 248px;
+  position: fixed;
+  inset: 0 auto 0 0;
+  background: #202922;
+  color: #f8faf7;
+  padding: 30px 18px;
+  display: flex;
+  flex-direction: column;
+  z-index: 2;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 8px 32px;
+}
+
+.brand-icon {
+  background: #c9363f;
+  color: white;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 22px;
+}
+
+.brand h1 {
+  font-size: 19px;
+  letter-spacing: 1.6px;
+  margin: 0 0 4px;
+}
+
+.brand span,
+.sidebar-label {
+  font-size: 9px;
+  color: #aebbb0;
+  letter-spacing: 1.3px;
+}
+
+.sidebar-label {
+  padding: 0 10px 12px;
+}
+
+.navigation {
+  display: grid;
+  gap: 7px;
+}
+
+.nav-link {
+  text-decoration: none;
+  color: #c5cec5;
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.nav-link:hover,
+.nav-link.active {
+  background: #35443a;
+  color: white;
+}
+
+.nav-link.active {
+  border-left: 3px solid #e34a50;
+}
+
+.nav-link:focus-visible {
+  outline: 2px solid #f8faf7;
+  outline-offset: -3px;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px 9px;
+  border-top: 1px solid #3b473d;
+  font-size: 12px;
+}
+
+.sidebar-footer small {
+  display: block;
+  color: #aebbb0;
+  margin-top: 5px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.status-dot.green {
+  background: #55c58a;
+}
+
+.main-content {
+  width: min(1800px, calc(100% - 248px));
+  margin-left: max(248px, calc((100% - 1552px) / 2));
+  padding: 30px 34px;
+  min-width: 0;
+}
+
+.topbar,
+.panel-heading,
+.system-status,
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.panel-heading {
+  flex-wrap: wrap;
+}
+
+.topbar > div,
+.panel-heading > div {
+  min-width: 0;
+}
+
+.topbar {
+  margin-bottom: 27px;
+}
+
+.topbar h2 {
+  color: #202a24;
+  font-size: clamp(22px, 2.5vw, 29px);
+  margin: 7px 0 0;
+  letter-spacing: -0.8px;
+}
+
+.eyebrow {
+  font-size: 10px;
+  font-weight: 750;
+  color: #7a867c;
+  letter-spacing: 1.25px;
+}
+
+.system-status {
+  background: white;
+  border: 1px solid #e7e9e4;
+  padding: 10px 13px;
+  border-radius: 30px;
+  font-size: 11px;
+  white-space: normal;
+}
+
+.welcome {
+  min-height: 180px;
+  padding: 30px 34px;
+  border-radius: 14px;
+  background: #a92b34;
+  color: white;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  overflow: hidden;
+}
+
+.eyebrow.light {
+  color: #f8d8d9;
+}
+
+.welcome h2 {
+  font-size: clamp(25px, 3vw, 37px);
+  margin: 12px 0 8px;
+  letter-spacing: -1.2px;
+}
+
+.welcome p {
+  color: #fbe8e8;
+  max-width: 480px;
+  font-size: 13px;
+  line-height: 1.7;
+  margin: 0;
+}
+
+.welcome-symbol {
+  font-size: 110px;
+  color: #f4b5b8;
+  opacity: 0.75;
+  padding-right: 28px;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 15px;
+  margin: 22px 0;
+}
+
+.metric-card,
+.panel {
+  background: white;
+  border: 1px solid #e8eae5;
+  border-radius: 12px;
+}
+
+.metric-card {
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  min-width: 0;
+  min-height: 154px;
+}
+
+.metric-label {
+  display: block;
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 1.4;
+  letter-spacing: 0.8px;
+  color: #778278;
+}
+
+.metric-card strong {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 42px;
+  margin: 12px 0 0;
+  font-size: 30px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.metric-note {
+  margin-top: auto;
+  padding-top: 12px;
+  color: #657166;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.metric-card .gateway-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 42px;
+  margin: 12px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 16px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.gateway-state--connected {
+  color: #197548;
+  background: #e5f5eb;
+}
+
+.gateway-state--not-connected {
+  color: #a52c35;
+  background: #fde7e7;
+}
+
+.gateway-state--unknown,
+.gateway-state--empty {
+  color: #566653;
+  background: #edf1eb;
+}
+
+.gateway-state-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.content-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(250px, 0.9fr);
+  gap: 18px;
+}
+
+.nodes-panel {
+  margin-bottom: 19px;
+}
+
+.nodes-panel .panel-heading > div {
+  flex: 1 1 240px;
+}
+
+.nodes-panel .panel-heading {
+  margin-bottom: 18px;
+}
+
+.nodes-intro {
+  color: #5f6c60;
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 8px 0 0;
+}
+
+.nodes-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.node-card {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid #e3eae1;
+  border-radius: 9px;
+  background: #f8faf7;
+}
+
+.node-card h4 {
+  margin: 0 0 18px;
+  color: #29342c;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.node-card-details {
+  display: grid;
+  gap: 14px;
+}
+
+.node-id,
+.node-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.node-field-label {
+  flex: 0 0 auto;
+  color: #5f6c60;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.node-field-value {
+  flex: 1 1 0;
+  min-width: 0;
+  color: #344238;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: right;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.node-status {
+  flex: 0 1 auto;
+  max-width: 100%;
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.node-status.online {
+  color: #197548;
+  background: #e5f5eb;
+}
+
+.node-status.offline {
+  color: #b4232d;
+  background: #fde7e7;
+}
+
+.node-status.unknown {
+  color: #566653;
+  background: #edf1eb;
+}
+
+.nodes-empty {
+  padding: 22px;
+  border-radius: 9px;
+  background: #f6f8f4;
+  text-align: center;
+}
+
+.nodes-empty strong {
+  color: #29342c;
+  font-size: 13px;
+}
+
+.nodes-empty p {
+  max-width: 460px;
+  margin: 7px auto 0;
+  color: #5f6c60;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.panel {
+  padding: 23px;
+  min-width: 0;
+}
+
+.panel-heading {
+  margin-bottom: 20px;
+  align-items: flex-start;
+}
+
+.panel-heading h3 {
+  margin: 7px 0 0;
+  font-size: 17px;
+  letter-spacing: -0.3px;
+}
+
+.demo-badge,
+.waiting-badge {
+  border-radius: 5px;
+  padding: 7px 9px;
+  font-size: 9px;
+  font-weight: 750;
+  white-space: normal;
+}
+
+.demo-badge {
+  color: #9b5c12;
+  background: #fff3dc;
+}
+
+.waiting-badge {
+  color: #6c766d;
+  background: #f0f2ee;
+}
+
+.filter-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #707b71;
+}
+
+.filter-row select {
+  border: 1px solid #dfe3dc;
+  background: white;
+  border-radius: 6px;
+  padding: 8px;
+  color: #29342c;
+  width: 155px;
+  max-width: 100%;
+  min-height: 40px;
+}
+
+.alert-list {
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.alert-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 14px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid #e3eae1;
+  border-radius: 9px;
+  background: #f8faf7;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.alert-row:hover {
+  border-color: #cfdccf;
+  background: #f5f8f4;
+}
+
+.alert-marker {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: #fdebec;
+  color: #b52b35;
+  font-weight: 800;
+  flex: 0 0 auto;
+}
+
+.alert-details {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.alert-details strong {
+  color: #29342c;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.alert-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.alert-details .alert-id,
+.alert-details .alert-location {
+  color: #69756a;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.alert-details .alert-time {
+  color: #405f47;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.alert-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 230px;
+  align-content: start;
+}
+
+.priority,
+.verification {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  padding: 7px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.priority.critical {
+  background: #fde7e7;
+  color: #b4232d;
+}
+
+.priority.high {
+  background: #fff0dc;
+  color: #9b5c12;
+}
+
+.priority.medium {
+  background: #edf1eb;
+  color: #566653;
+}
+
+.verification.verified {
+  background: #e5f5eb;
+  color: #197548;
+}
+
+.verification.pending {
+  background: #f0f0ed;
+  color: #6b7169;
+}
+
+.acknowledge-button {
+  cursor: pointer;
+  background: white;
+  border: 1px solid #d9e0d8;
+  color: #566257;
+  border-radius: 6px;
+  padding: 9px 11px;
+  font-size: 10px;
+  font-weight: 700;
+  min-width: 0;
+  min-height: 38px;
+  overflow-wrap: anywhere;
+}
+
+.acknowledge-button:hover {
+  border-color: #e8c5c6;
+  background: #fff0f0;
+  color: #a92b34;
+}
+
+.acknowledge-button:focus-visible,
+.filter-row select:focus-visible {
+  outline: 2px solid #197548;
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.empty-state {
+  list-style: none;
+  padding: 25px 0;
+  text-align: center;
+  color: #7a867c;
+  font-size: 12px;
+}
+
+.demo-notice {
+  background: #faf6eb;
+  color: #84662e;
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 10px;
+  line-height: 1.6;
+  margin: 18px 0 0;
+}
+
+.map-placeholder {
+  min-height: 300px;
+  min-width: 0;
+  border: 1px solid #dfe7dd;
+  border-radius: 10px;
+  background: #f4f7f2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  padding: 28px clamp(18px, 5vw, 36px);
+}
+
+.map-cross {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #efd6d4;
+  border-radius: 12px;
+  background: #fbefed;
+  color: #a92b34;
+  font-size: 26px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.map-placeholder strong {
+  color: #29342c;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.25px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.map-placeholder p {
+  max-width: 290px;
+  color: #5f6c60;
+  font-size: 12px;
+  line-height: 1.65;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.map-caption {
+  color: #395c43;
+  background: #e8f1e8;
+  border: 1px solid #cfdfcf;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.9px;
+  line-height: 1.4;
+  margin-top: 2px;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.security-panel {
+  margin-top: 19px;
+}
+
+.security-panel .panel-heading {
+  align-items: center;
+}
+
+.security-panel .panel-heading > div {
+  flex: 1 1 240px;
+}
+
+.security-panel .waiting-badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.security-status-badge {
+  border: 1px solid transparent;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.security-status-badge--connected {
+  color: #276341;
+  background: #e9f4ec;
+  border-color: #cfe5d5;
+}
+
+.security-status-badge--not-connected,
+.security-status-badge--error {
+  color: #96363a;
+  background: #fbebea;
+  border-color: #efd0ce;
+}
+
+.security-status-badge--unknown,
+.security-status-badge--loading {
+  color: #626c63;
+  background: #f0f2ee;
+  border-color: #e0e5df;
+}
+
+.security-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 20px;
+  border: 1px solid #e6ebe3;
+  border-radius: 9px;
+  background: #f6f8f4;
+}
+
+.security-empty--connected {
+  border-color: #d7e9db;
+  background: #f3f8f3;
+}
+
+.security-empty--not-connected,
+.security-empty--demo,
+.security-empty--error {
+  border-color: #eed9d7;
+  background: #fcf6f5;
+}
+
+.security-empty--loading {
+  border-color: #e6e5d7;
+  background: #faf9f2;
+}
+
+.security-event-list {
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.security-event-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 18px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid #e3eae1;
+  border-radius: 9px;
+  background: #f8faf7;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.security-event-list li:hover {
+  border-color: #cfdccf;
+  background: #f5f8f4;
+}
+
+.security-event-list strong {
+  min-width: 0;
+  color: #29342c;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.security-event-list time {
+  display: block;
+  min-width: 0;
+  color: #758075;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: right;
+}
+
+.security-empty > div {
+  min-width: 0;
+}
+
+.security-icon {
+  width: 31px;
+  height: 31px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #e8ece7;
+  color: #58635a;
+  flex: 0 0 auto;
+  font-size: 14px;
+  font-weight: 750;
+}
+
+.security-empty--connected .security-icon {
+  background: #e1f2e6;
+  color: #197548;
+}
+
+.security-empty--not-connected .security-icon,
+.security-empty--demo .security-icon,
+.security-empty--error .security-icon {
+  background: #f5e2e0;
+  color: #a2383c;
+}
+
+.security-empty--loading .security-icon {
+  background: #f2efd9;
+  color: #756a2c;
+}
+
+.security-empty strong {
+  color: #29342c;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.security-empty p {
+  font-size: 12px;
+  color: #758075;
+  line-height: 1.65;
+  margin: 7px 0 0;
+}
+
+@media (max-width: 650px) {
+  .security-event-list li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+    padding: 14px;
+  }
+
+  .security-event-list time {
+    text-align: left;
+  }
+
+  .security-empty {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 380px) {
+  .security-panel .waiting-badge {
+    text-align: left;
+  }
+
+  .security-empty {
+    gap: 10px;
+    padding: 14px;
+  }
+
+  .security-icon {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+.footer {
+  margin-top: 25px;
+  padding: 15px 0;
+  color: #858d84;
+  font-size: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1150px) {
+  .sidebar {
+    width: 205px;
+  }
+
+  .main-content {
+    width: calc(100% - 205px);
+    margin-left: 205px;
+    padding: 25px 20px;
+  }
+
+  .metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .content-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 650px) {
+  .sidebar {
+    position: static;
+    width: 100%;
+    padding: 18px;
+    min-width: 0;
+  }
+
+  .brand {
+    padding-bottom: 18px;
+  }
+
+  .sidebar-label,
+  .sidebar-footer {
+    display: none;
+  }
+
+  .navigation {
+    display: flex;
+    overflow-x: auto;
+    min-width: 0;
+    scrollbar-width: thin;
+  }
+
+  .nav-link {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .main-content {
+    width: 100%;
+    margin-left: 0;
+    padding: 18px 13px;
+  }
+
+  .topbar {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .welcome {
+    padding: 23px;
+  }
+
+  .system-status {
+    max-width: 100%;
+  }
+
+  .welcome-symbol {
+    display: none;
+  }
+
+  .metrics-grid {
+    gap: 10px;
+  }
+
+  .metric-card {
+    padding: 14px;
+  }
+
+  .metric-card strong {
+    font-size: 26px;
+  }
+
+  .panel {
+    padding: 16px;
+  }
+
+  .nodes-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .node-card {
+    padding: 15px;
+  }
+
+  .nodes-empty {
+    padding: 17px 14px;
+  }
+
+  .alert-row {
+    grid-template-columns: 30px minmax(0, 1fr);
+    gap: 10px;
+    padding: 14px;
+  }
+
+  .alert-details {
+    grid-column: 2;
+  }
+
+  .alert-actions {
+    grid-column: 2;
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+
+  .filter-row {
+    align-items: stretch;
+  }
+
+  .filter-row select {
+    width: 100%;
+    max-width: none;
+    min-height: 44px;
+  }
+
+  .acknowledge-button {
+    min-height: 44px;
+  }
+
+  .alert-actions .priority,
+  .alert-actions .verification {
+    min-height: 32px;
+  }
+
+  .map-placeholder {
+    min-height: 220px;
+  }
+}
+
+@media (max-width: 380px) {
+  .metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.topbar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.gateway-connect-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.gateway-url-input {
+  padding: 7px 10px;
+  border: 1px solid #cdd6cf;
+  border-radius: 8px;
+  font-size: 12px;
+  min-width: 190px;
+  background: #ffffff;
+  color: #202a24;
+}
+
+.gateway-control-btn {
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid #2b4a34;
+  background: #2b4a34;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gateway-control-btn.secondary {
+  background: #ffffff;
+  color: #202a24;
+  border-color: #c5cec5;
+}
+
+.alert-description {
+  margin: 4px 0;
+  font-size: 13px;
+  color: #36453a;
+}
+
+.alert-battery {
+  font-size: 11px;
+  color: #4f5f53;
+}
+
+.delivery-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #e8f1ea;
+  color: #23472c;
+}
+
+.security-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.security-chip {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #eff2ef;
+  color: #2c3c31;
+}
+
+.live-map-container {
+  display: grid;
+  gap: 12px;
+}
+
+.live-coordinate-svg {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid #dce4dd;
+}
+
+.live-coordinates-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: #324036;
+}
+
+.telemetry-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ack-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #d9efe1;
+  color: #185c30;
+}
+
+.live-ack-button {
+  background: #23472c;
+  color: #ffffff;
+  border-color: #23472c;
+}
+
+.ack-feedback {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #23472c;
+}
+
+
+
+
+========== src\index.css ==========
+
+:root {
+  --text: #6b6375;
+  --text-h: #08060d;
+  --bg: #fff;
+  --border: #e5e4e7;
+  --code-bg: #f4f3ec;
+  --accent: #aa3bff;
+  --accent-bg: rgba(170, 59, 255, 0.1);
+  --accent-border: rgba(170, 59, 255, 0.5);
+  --social-bg: rgba(244, 243, 236, 0.5);
+  --shadow:
+    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+
+  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, Consolas, monospace;
+
+  font: 18px/145% var(--sans);
+  letter-spacing: 0.18px;
+  color-scheme: light dark;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  @media (max-width: 1024px) {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #9ca3af;
+    --text-h: #f3f4f6;
+    --bg: #16171d;
+    --border: #2e303a;
+    --code-bg: #1f2028;
+    --accent: #c084fc;
+    --accent-bg: rgba(192, 132, 252, 0.15);
+    --accent-border: rgba(192, 132, 252, 0.5);
+    --social-bg: rgba(47, 48, 58, 0.5);
+    --shadow:
+      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+  }
+
+  #social .button-icon {
+    filter: invert(1) brightness(2);
+  }
+}
+
+#root {
+  width: 100%;
+  margin: 0;
+  text-align: left;
+  min-height: 100svh;
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+h1,
+h2 {
+  font-family: var(--heading);
+  font-weight: 500;
+  color: var(--text-h);
+}
+
+h1 {
+  font-size: 56px;
+  letter-spacing: -1.68px;
+  margin: 32px 0;
+  @media (max-width: 1024px) {
+    font-size: 36px;
+    margin: 20px 0;
+  }
+}
+h2 {
+  font-size: 24px;
+  line-height: 118%;
+  letter-spacing: -0.24px;
+  margin: 0 0 8px;
+  @media (max-width: 1024px) {
+    font-size: 20px;
+  }
+}
+p {
+  margin: 0;
+}
+
+code,
+.counter {
+  font-family: var(--mono);
+  display: inline-flex;
+  border-radius: 4px;
+  color: var(--text-h);
+}
+
+code {
+  font-size: 15px;
+  line-height: 135%;
+  padding: 4px 8px;
+  background: var(--code-bg);
+}
+
+
+========== src\types\dashboard.ts ==========
+
+export type AlertPriority = "Critical" | "High" | "Medium";
+
+export type AlertVerificationStatus = "Verified" | "Pending";
+
+export type DeliveryState =
+  | "READY"
+  | "PREPARING_SOS"
+  | "QUEUED_OFFLINE"
+  | "TRANSMITTING"
+  | "FORWARDED_TO_PEER"
+  | "RECEIVED_BY_GATEWAY"
+  | "DELIVERED_TO_DASHBOARD"
+  | "EXPIRED"
+  | "REJECTED_OR_FAILED";
+
+export type SignatureState =
+  | "UNVERIFIED"
+  | "SIGNATURE_VERIFIED"
+  | "SIGNATURE_INVALID";
+
+export type SenderAuthorizationState =
+  | "UNKNOWN"
+  | "SENDER_AUTHORIZED"
+  | "UNAUTHORIZED_SENDER";
+
+export type PayloadState =
+  | "NOT_DECRYPTED"
+  | "DECRYPTED_SUCCESS"
+  | "DECRYPTION_FAILED";
+
+export type ReplayState =
+  | "NOT_CHECKED"
+  | "CLEAR"
+  | "REPLAY_DETECTED";
+
+export interface IncidentSecurityMetadata {
+  signatureState?: SignatureState;
+  senderAuthorizationState?: SenderAuthorizationState;
+  payloadState?: PayloadState;
+  replayState?: ReplayState;
+  verifiedAt?: string;
+}
+
+export interface AlertLocationDetails {
+  status: "LOCATION_AVAILABLE" | "LOCATION_UNAVAILABLE";
+  latitude?: number;
+  longitude?: number;
+  accuracyMeters?: number;
+  timestamp?: string;
+}
+
+export interface SosAlert {
+  id: string;
+  incidentId?: string;
+  type: string;
+  description?: string;
+  location: string;
+  locationDetails?: AlertLocationDetails;
+  time: string;
+  priority: AlertPriority;
+  verificationStatus?: AlertVerificationStatus;
+  deliveryState?: DeliveryState;
+  securityMetadata?: IncidentSecurityMetadata;
+  batteryLevelPercent?: number;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
+  acknowledgementNote?: string;
+}
+
+export interface NetworkNode {
+  id: string;
+  name: string;
+  status: "Online" | "Offline" | "Unknown";
+  nodeType?: string;
+  transport?: string;
+  rssiDbm?: number;
+  lastSeen?: string;
+}
+
+export interface GatewayStatus {
+  connectionState: "Connected" | "Not connected" | "Unknown";
+  detail: string;
+}
+
+export interface SecurityEvent {
+  id: string;
+  description: string;
+  time: string;
+  eventType?: string;
+  severity?: string;
+  messageId?: string;
+  reasonCode?: string;
+  deliveryState?: DeliveryState;
+}
+
+export interface DtnQueueTelemetry {
+  totalEnvelopes: number;
+  queuedOffline: number;
+  transmitting: number;
+  forwardedToPeer: number;
+  deliveredToGateway: number;
+  expired: number;
+  failed: number;
+}
+
+export interface GatewayTrustSummary {
+  mode: string;
+  activeRecipientKeyId?: string;
+  localGatewayDecryptionReady: boolean;
+}
+
+export interface DispatcherAckResult {
+  messageId: string;
+  incidentId: string;
+  acknowledgementId: string;
+  acknowledgedAt: string;
+  acknowledgedBy: string;
+  note?: string;
+  duplicate?: boolean;
+}
+
+export type SecurityFeedStatus = "connected" | "not-connected" | "unknown";
+
+export interface DashboardData {
+  source: "demo" | "backend";
+  alerts: SosAlert[];
+  networkNodes: NetworkNode[];
+  gatewayStatus: GatewayStatus | null;
+  securityFeedStatus: SecurityFeedStatus;
+  securityEvents: SecurityEvent[];
+  serverTime?: string;
+  pendingUploadCount?: number;
+  dtnTelemetry?: DtnQueueTelemetry;
+  trustSummary?: GatewayTrustSummary;
+}
+
+export interface DashboardDataSource {
+  getDashboardData(): Promise<DashboardData>;
+  acknowledgeAlert?(messageId: string, note?: string): Promise<DispatcherAckResult>;
+}
+
+
+========== src\data\dashboardDataSource.ts ==========
+
+import {
+  createHttpDashboardDataSource,
+  parseBackendDashboardPayload,
+  parseSplitContractOverview,
+} from "./backendSchema";
+import { demoDashboardData } from "./demoData";
+import type { DashboardDataSource } from "../types/dashboard";
+
+export {
+  createHttpDashboardDataSource,
+  parseBackendDashboardPayload,
+  parseSplitContractOverview,
+};
+
+export function resolveConfiguredDashboardDataSource(
+  configuredApiBaseUrl: string | undefined = import.meta.env.VITE_RESQNET_API_BASE_URL,
+  fetchImpl: typeof fetch = fetch,
+): DashboardDataSource {
+  const trimmed = configuredApiBaseUrl?.trim();
+  if (!trimmed) {
+    return {
+      async getDashboardData() {
+        return demoDashboardData;
+      },
+    };
+  }
+  try {
+    return createHttpDashboardDataSource(trimmed, fetchImpl);
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error ? error.message : "Configured RESQNET API base URL is invalid.";
+    return {
+      async getDashboardData() {
+        throw new Error(message);
+      },
+    };
+  }
+}
+
+export const dashboardDataSource: DashboardDataSource =
+  resolveConfiguredDashboardDataSource();
+
+
+========== src\data\demoData.ts ==========
+
+import type { DashboardData } from "../types/dashboard";
+
+export const demoDashboardData: DashboardData = {
+  source: "demo",
+  alerts: [
+    {
+      id: "SOS-001",
+      type: "Medical emergency",
+      location: "Demo location A",
+      time: "10:42 AM",
+      priority: "Critical",
+    },
+    {
+      id: "SOS-002",
+      type: "Flood rescue",
+      location: "Demo location B",
+      time: "10:39 AM",
+      priority: "High",
+    },
+    {
+      id: "SOS-003",
+      type: "General assistance",
+      location: "Demo location C",
+      time: "10:31 AM",
+      priority: "Medium",
+    },
+  ],
+  networkNodes: [],
+  gatewayStatus: {
+    connectionState: "Not connected",
+    detail: "No gateway API configured",
+  },
+  securityFeedStatus: "not-connected",
+  securityEvents: [],
+};
+
+
+========== src\data\backendSchema.ts ==========
+
+import type {
+  AlertLocationDetails,
+  AlertPriority,
+  AlertVerificationStatus,
+  DashboardData,
+  DashboardDataSource,
+  DeliveryState,
+  DispatcherAckResult,
+  DtnQueueTelemetry,
+  GatewayStatus,
+  GatewayTrustSummary,
+  IncidentSecurityMetadata,
+  NetworkNode,
+  PayloadState,
+  ReplayState,
+  SecurityEvent,
+  SecurityFeedStatus,
+  SenderAuthorizationState,
+  SignatureState,
+  SosAlert,
+} from "../types/dashboard";
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_DASHBOARD_PATH = "/api/v1/dashboard";
+
+const VALID_PRIORITIES = new Set<AlertPriority>(["Critical", "High", "Medium"]);
+const VALID_NODE_STATUSES = new Set<NetworkNode["status"]>([
+  "Online",
+  "Offline",
+  "Unknown",
+]);
+const VALID_GATEWAY_STATES = new Set<GatewayStatus["connectionState"]>([
+  "Connected",
+  "Not connected",
+  "Unknown",
+]);
+const VALID_FEED_STATUSES = new Set<SecurityFeedStatus>([
+  "connected",
+  "not-connected",
+  "unknown",
+]);
+const VALID_DELIVERY_STATES = new Set<DeliveryState>([
+  "READY",
+  "PREPARING_SOS",
+  "QUEUED_OFFLINE",
+  "TRANSMITTING",
+  "FORWARDED_TO_PEER",
+  "RECEIVED_BY_GATEWAY",
+  "DELIVERED_TO_DASHBOARD",
+  "EXPIRED",
+  "REJECTED_OR_FAILED",
+]);
+const VALID_SIG_STATES = new Set<SignatureState>([
+  "UNVERIFIED",
+  "SIGNATURE_VERIFIED",
+  "SIGNATURE_INVALID",
+]);
+const VALID_AUTH_STATES = new Set<SenderAuthorizationState>([
+  "UNKNOWN",
+  "SENDER_AUTHORIZED",
+  "UNAUTHORIZED_SENDER",
+]);
+const VALID_PAYLOAD_STATES = new Set<PayloadState>([
+  "NOT_DECRYPTED",
+  "DECRYPTED_SUCCESS",
+  "DECRYPTION_FAILED",
+]);
+const VALID_REPLAY_STATES = new Set<ReplayState>([
+  "NOT_CHECKED",
+  "CLEAR",
+  "REPLAY_DETECTED",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readRequiredNonBlankString(
+  record: Record<string, unknown>,
+  field: string,
+): string {
+  const value = record[field];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Dashboard payload field "${field}" must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
+function readOptionalEnum<T extends string>(
+  value: unknown,
+  allowed: Set<T>,
+  field: string,
+): T | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== "string" || !allowed.has(value as T)) {
+    throw new Error(`Dashboard payload field "${field}" has invalid value.`);
+  }
+  return value as T;
+}
+
+function parseSecurityMetadata(raw: unknown): IncidentSecurityMetadata | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!isRecord(raw)) {
+    throw new Error('Dashboard alert field "security" must be an object.');
+  }
+  const signatureState = readOptionalEnum(
+    raw.signatureState ?? raw.signature_state,
+    VALID_SIG_STATES,
+    "signature_state",
+  );
+  const senderAuthorizationState = readOptionalEnum(
+    raw.senderAuthorizationState ?? raw.sender_authorization_state,
+    VALID_AUTH_STATES,
+    "sender_authorization_state",
+  );
+  const payloadState = readOptionalEnum(
+    raw.payloadState ?? raw.payload_state,
+    VALID_PAYLOAD_STATES,
+    "payload_state",
+  );
+  const replayState = readOptionalEnum(
+    raw.replayState ?? raw.replay_state,
+    VALID_REPLAY_STATES,
+    "replay_state",
+  );
+  const verifiedAtRaw = raw.verifiedAt ?? raw.verified_at;
+  if (
+    verifiedAtRaw !== undefined &&
+    verifiedAtRaw !== null &&
+    (typeof verifiedAtRaw !== "string" || verifiedAtRaw.trim().length === 0)
+  ) {
+    throw new Error('Dashboard alert field "verified_at" must be a non-empty string.');
+  }
+  return {
+    signatureState,
+    senderAuthorizationState,
+    payloadState,
+    replayState,
+    verifiedAt: typeof verifiedAtRaw === "string" ? verifiedAtRaw.trim() : undefined,
+  };
+}
+
+function resolveVerificationStatus(
+  rawStatus: unknown,
+  securityMetadata: IncidentSecurityMetadata | undefined,
+): AlertVerificationStatus | undefined {
+  if (securityMetadata) {
+    const allVerified =
+      securityMetadata.signatureState === "SIGNATURE_VERIFIED" &&
+      securityMetadata.senderAuthorizationState === "SENDER_AUTHORIZED" &&
+      securityMetadata.payloadState === "DECRYPTED_SUCCESS" &&
+      securityMetadata.replayState === "CLEAR";
+    return allVerified ? "Verified" : "Pending";
+  }
+  if (rawStatus === undefined || rawStatus === null) {
+    return undefined;
+  }
+  if (rawStatus !== "Verified" && rawStatus !== "Pending") {
+    throw new Error('Dashboard alert field "verificationStatus" must be "Verified" or "Pending".');
+  }
+  return rawStatus;
+}
+
+function parseLocationDetails(raw: unknown): AlertLocationDetails | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!isRecord(raw)) {
+    throw new Error('Dashboard alert field "locationDetails" must be an object.');
+  }
+  const status = raw.status;
+  if (status !== "LOCATION_AVAILABLE" && status !== "LOCATION_UNAVAILABLE") {
+    throw new Error('Dashboard alert field "locationDetails.status" is invalid.');
+  }
+  if (status === "LOCATION_UNAVAILABLE") {
+    return { status };
+  }
+  const latitude = raw.latitude;
+  const longitude = raw.longitude;
+  if (
+    typeof latitude !== "number" ||
+    !Number.isFinite(latitude) ||
+    latitude < -90 ||
+    latitude > 90 ||
+    typeof longitude !== "number" ||
+    !Number.isFinite(longitude) ||
+    longitude < -180 ||
+    longitude > 180
+  ) {
+    throw new Error("Dashboard alert coordinates are out of range.");
+  }
+  const accuracyRaw = raw.accuracyMeters ?? raw.accuracy_meters;
+  if (
+    accuracyRaw !== undefined &&
+    accuracyRaw !== null &&
+    (typeof accuracyRaw !== "number" || !Number.isFinite(accuracyRaw) || accuracyRaw < 0)
+  ) {
+    throw new Error('Dashboard alert field "accuracy_meters" must be a non-negative number.');
+  }
+  const timestampRaw = raw.timestamp;
+  if (
+    timestampRaw !== undefined &&
+    timestampRaw !== null &&
+    (typeof timestampRaw !== "string" || timestampRaw.trim().length === 0)
+  ) {
+    throw new Error('Dashboard alert field "locationDetails.timestamp" must be a non-empty string.');
+  }
+  return {
+    status,
+    latitude,
+    longitude,
+    ...(typeof accuracyRaw === "number" ? { accuracyMeters: accuracyRaw } : {}),
+    ...(typeof timestampRaw === "string" ? { timestamp: timestampRaw.trim() } : {}),
+  };
+}
+
+function parseAlert(raw: unknown): SosAlert {
+  if (!isRecord(raw)) {
+    throw new Error("Each dashboard alert entry must be an object.");
+  }
+  const id = readRequiredNonBlankString(raw, "id");
+  const type = readRequiredNonBlankString(raw, "type");
+  const location = readRequiredNonBlankString(raw, "location");
+  const time = readRequiredNonBlankString(raw, "time");
+  const priority = raw.priority;
+  if (typeof priority !== "string" || !VALID_PRIORITIES.has(priority as AlertPriority)) {
+    throw new Error(`Alert "${id}" has unsupported priority.`);
+  }
+  const descriptionRaw = raw.description;
+  if (
+    descriptionRaw !== undefined &&
+    descriptionRaw !== null &&
+    typeof descriptionRaw !== "string"
+  ) {
+    throw new Error(`Alert "${id}" has invalid description.`);
+  }
+  const description =
+    typeof descriptionRaw === "string" && descriptionRaw.trim().length > 0
+      ? descriptionRaw.trim()
+      : undefined;
+  const locationDetails = parseLocationDetails(raw.locationDetails ?? raw.location_details);
+  const batteryRaw = raw.batteryLevelPercent ?? raw.battery_level_percent;
+  const batteryLevelPercent =
+    typeof batteryRaw === "number" &&
+    Number.isInteger(batteryRaw) &&
+    batteryRaw >= 0 &&
+    batteryRaw <= 100
+      ? batteryRaw
+      : undefined;
+  const deliveryState = readOptionalEnum(
+    raw.deliveryState ?? raw.delivery_state,
+    VALID_DELIVERY_STATES,
+    "delivery_state",
+  );
+  const securityMetadata = parseSecurityMetadata(raw.securityMetadata ?? raw.security);
+  const verificationStatus = resolveVerificationStatus(
+    raw.verificationStatus,
+    securityMetadata,
+  );
+  const incidentId = readOptionalNonBlankString(raw.incidentId ?? raw.incident_id);
+  const acknowledgedAt = readOptionalNonBlankString(raw.acknowledgedAt ?? raw.acknowledged_at);
+  const acknowledgedBy = readOptionalNonBlankString(raw.acknowledgedBy ?? raw.acknowledged_by);
+  const acknowledgementNote = readOptionalNonBlankString(raw.acknowledgementNote ?? raw.acknowledgement_note);
+  return {
+    id,
+    ...(incidentId ? { incidentId } : {}),
+    type,
+    ...(description ? { description } : {}),
+    location,
+    ...(locationDetails ? { locationDetails } : {}),
+    time,
+    priority: priority as AlertPriority,
+    ...(verificationStatus ? { verificationStatus } : {}),
+    ...(deliveryState ? { deliveryState } : {}),
+    ...(securityMetadata ? { securityMetadata } : {}),
+    ...(batteryLevelPercent !== undefined ? { batteryLevelPercent } : {}),
+    ...(acknowledgedAt ? { acknowledgedAt } : {}),
+    ...(acknowledgedBy ? { acknowledgedBy } : {}),
+    ...(acknowledgementNote ? { acknowledgementNote } : {}),
+  };
+}
+
+function readOptionalNonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function deduplicateAlerts(alerts: SosAlert[]): SosAlert[] {
+  const byId = new Map<string, SosAlert>();
+  for (const alert of alerts) {
+    const existing = byId.get(alert.id);
+    if (!existing) {
+      byId.set(alert.id, alert);
+    } else if (
+      existing.verificationStatus !== "Verified" &&
+      alert.verificationStatus === "Verified"
+    ) {
+      byId.set(alert.id, alert);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function parseNetworkNode(raw: unknown): NetworkNode {
+  if (!isRecord(raw)) {
+    throw new Error("Each network node entry must be an object.");
+  }
+  const id = readRequiredNonBlankString(raw, "id");
+  const name = readRequiredNonBlankString(raw, "name");
+  const status = raw.status;
+  if (typeof status !== "string" || !VALID_NODE_STATUSES.has(status as NetworkNode["status"])) {
+    throw new Error(`Network node "${id}" has invalid status.`);
+  }
+  const nodeType = readOptionalNonBlankString(raw.nodeType ?? raw.node_type);
+  const transport = readOptionalNonBlankString(raw.transport);
+  const rssiDbm = typeof raw.rssiDbm === "number" && Number.isFinite(raw.rssiDbm) ? raw.rssiDbm : undefined;
+  const lastSeen = readOptionalNonBlankString(raw.lastSeen ?? raw.last_seen);
+  return {
+    id,
+    name,
+    status: status as NetworkNode["status"],
+    ...(nodeType ? { nodeType } : {}),
+    ...(transport ? { transport } : {}),
+    ...(rssiDbm !== undefined ? { rssiDbm } : {}),
+    ...(lastSeen ? { lastSeen } : {}),
+  };
+}
+
+function parseGatewayStatus(raw: unknown): GatewayStatus | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (!isRecord(raw)) {
+    throw new Error('Dashboard payload field "gatewayStatus" must be an object or null.');
+  }
+  const connectionState = raw.connectionState;
+  if (
+    typeof connectionState !== "string" ||
+    !VALID_GATEWAY_STATES.has(connectionState as GatewayStatus["connectionState"])
+  ) {
+    throw new Error('Dashboard payload field "gatewayStatus.connectionState" is invalid.');
+  }
+  const detail = readRequiredNonBlankString(raw, "detail");
+  return {
+    connectionState: connectionState as GatewayStatus["connectionState"],
+    detail,
+  };
+}
+
+function parseSecurityEvent(raw: unknown): SecurityEvent {
+  if (!isRecord(raw)) {
+    throw new Error("Each security event entry must be an object.");
+  }
+  const eventType = readOptionalNonBlankString(raw.eventType ?? raw.event_type);
+  const severity = readOptionalNonBlankString(raw.severity);
+  const messageId = readOptionalNonBlankString(raw.messageId ?? raw.message_id);
+  const reasonCode = readOptionalNonBlankString(raw.reasonCode ?? raw.reason_code);
+  const deliveryState = readOptionalEnum(
+    raw.deliveryState ?? raw.delivery_state,
+    VALID_DELIVERY_STATES,
+    "delivery_state",
+  );
+  return {
+    id: readRequiredNonBlankString(raw, "id"),
+    description: readRequiredNonBlankString(raw, "description"),
+    time: readRequiredNonBlankString(raw, "time"),
+    ...(eventType ? { eventType } : {}),
+    ...(severity ? { severity } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(reasonCode ? { reasonCode } : {}),
+    ...(deliveryState ? { deliveryState } : {}),
+  };
+}
+
+function parseDtnTelemetry(raw: unknown): DtnQueueTelemetry | undefined {
+  if (raw === undefined || raw === null || !isRecord(raw)) {
+    return undefined;
+  }
+  const totalEnvelopes = readNonNegativeInt(raw.totalEnvelopes ?? raw.total_envelopes);
+  const queuedOffline = readNonNegativeInt(raw.queuedOffline ?? raw.queued_offline);
+  const transmitting = readNonNegativeInt(raw.transmitting);
+  const forwardedToPeer = readNonNegativeInt(raw.forwardedToPeer ?? raw.forwarded_to_peer);
+  const deliveredToGateway = readNonNegativeInt(raw.deliveredToGateway ?? raw.delivered_to_gateway);
+  const expired = readNonNegativeInt(raw.expired);
+  const failed = readNonNegativeInt(raw.failed);
+  if (
+    totalEnvelopes === undefined ||
+    queuedOffline === undefined ||
+    transmitting === undefined ||
+    forwardedToPeer === undefined ||
+    deliveredToGateway === undefined ||
+    expired === undefined ||
+    failed === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    totalEnvelopes,
+    queuedOffline,
+    transmitting,
+    forwardedToPeer,
+    deliveredToGateway,
+    expired,
+    failed,
+  };
+}
+
+function parseTrustSummary(raw: unknown): GatewayTrustSummary | undefined {
+  if (raw === undefined || raw === null || !isRecord(raw)) {
+    return undefined;
+  }
+  const mode = readOptionalNonBlankString(raw.mode);
+  if (!mode || typeof raw.localGatewayDecryptionReady !== "boolean") {
+    return undefined;
+  }
+  const activeRecipientKeyId = readOptionalNonBlankString(
+    raw.activeRecipientKeyId ?? raw.active_recipient_key_id,
+  );
+  return {
+    mode,
+    ...(activeRecipientKeyId ? { activeRecipientKeyId } : {}),
+    localGatewayDecryptionReady: raw.localGatewayDecryptionReady,
+  };
+}
+
+/**
+ * Validates untrusted backend dashboard JSON fail-closed, deduplicates incidents by stable `id`,
+ * and refuses to promote unverified incidents into `Verified` state without backend security proof.
+ */
+export function parseBackendDashboardPayload(payload: unknown): DashboardData {
+  if (!isRecord(payload)) {
+    throw new Error("Backend dashboard response must be a JSON object.");
+  }
+  if (!Array.isArray(payload.alerts)) {
+    throw new Error('Backend dashboard response missing "alerts" array.');
+  }
+  if (!Array.isArray(payload.networkNodes)) {
+    throw new Error('Backend dashboard response missing "networkNodes" array.');
+  }
+  if (!Array.isArray(payload.securityEvents)) {
+    throw new Error('Backend dashboard response missing "securityEvents" array.');
+  }
+  const securityFeedStatus = payload.securityFeedStatus;
+  if (
+    typeof securityFeedStatus !== "string" ||
+    !VALID_FEED_STATUSES.has(securityFeedStatus as SecurityFeedStatus)
+  ) {
+    throw new Error('Backend dashboard response has invalid "securityFeedStatus".');
+  }
+  const serverTimeRaw = payload.serverTime ?? payload.server_time;
+  const serverTime =
+    typeof serverTimeRaw === "string" && serverTimeRaw.trim().length > 0
+      ? serverTimeRaw.trim()
+      : undefined;
+  const pendingUploadCount = readNonNegativeInt(
+    payload.pendingUploadCount ?? payload.pending_upload_count,
+  );
+  const dtnTelemetry = parseDtnTelemetry(payload.dtnTelemetry ?? payload.dtn_telemetry);
+  const trustSummary = parseTrustSummary(payload.trustSummary ?? payload.trust_summary);
+
+  return {
+    source: "backend",
+    alerts: deduplicateAlerts(payload.alerts.map(parseAlert)),
+    networkNodes: payload.networkNodes.map(parseNetworkNode),
+    gatewayStatus: parseGatewayStatus(payload.gatewayStatus),
+    securityFeedStatus: securityFeedStatus as SecurityFeedStatus,
+    securityEvents: payload.securityEvents.map(parseSecurityEvent),
+    ...(serverTime ? { serverTime } : {}),
+    ...(pendingUploadCount !== undefined ? { pendingUploadCount } : {}),
+    ...(dtnTelemetry ? { dtnTelemetry } : {}),
+    ...(trustSummary ? { trustSummary } : {}),
+  };
+}
+
+function formatContractLocation(locationRaw: unknown): {
+  display: string;
+  details?: AlertLocationDetails;
+} {
+  const details = parseLocationDetails(locationRaw);
+  if (!details || details.status === "LOCATION_UNAVAILABLE" || details.latitude === undefined || details.longitude === undefined) {
+    return { display: "Location unavailable", ...(details ? { details } : {}) };
+  }
+  const coords = `${details.latitude.toFixed(4)}, ${details.longitude.toFixed(4)}`;
+  const display =
+    details.accuracyMeters !== undefined
+      ? `${coords} (Â±${Math.max(1, Math.trunc(details.accuracyMeters))}m)`
+      : coords;
+  return { display, details };
+}
+
+export function parseSplitContractOverview(
+  incidentsPayload: unknown,
+  gatewayStatusPayload: unknown,
+  securityEventsPayload: unknown,
+): DashboardData {
+  if (!isRecord(incidentsPayload) || !Array.isArray(incidentsPayload.items)) {
+    throw new Error('Contract incidents response missing "items" array.');
+  }
+  if (!isRecord(gatewayStatusPayload) || !Array.isArray(gatewayStatusPayload.items)) {
+    throw new Error('Contract gateway status response missing "items" array.');
+  }
+  if (!isRecord(securityEventsPayload) || !Array.isArray(securityEventsPayload.items)) {
+    throw new Error('Contract security events response missing "items" array.');
+  }
+
+  const alerts: SosAlert[] = deduplicateAlerts(
+    incidentsPayload.items.map((item) => {
+      if (!isRecord(item)) {
+        throw new Error("Contract incident item must be an object.");
+      }
+      const id = readRequiredNonBlankString(item, "message_id");
+      const type = readRequiredNonBlankString(item, "category");
+      const loc = formatContractLocation(item.location);
+      return parseAlert({
+        id,
+        incidentId: item.incident_id,
+        type,
+        description: item.description,
+        location: loc.display,
+        locationDetails: loc.details,
+        time: readRequiredNonBlankString(item, "received_at"),
+        priority: item.priority,
+        deliveryState: item.delivery_state,
+        security: item.security,
+        acknowledgedAt: item.acknowledged_at,
+        acknowledgedBy: item.acknowledged_by,
+        acknowledgementNote: item.acknowledgement_note,
+      });
+    }),
+  );
+
+  const gwItem = gatewayStatusPayload.items[0];
+  let gatewayStatus: GatewayStatus | null = null;
+  let pendingUploadCount: number | undefined;
+  let dtnTelemetry: DtnQueueTelemetry | undefined;
+  let trustMode: string | undefined;
+  const networkNodes: NetworkNode[] = [];
+  if (isRecord(gwItem)) {
+    const gwId = readRequiredNonBlankString(gwItem, "gateway_id");
+    const rawConn = readOptionalNonBlankString(gwItem.connection_state) ?? "UNKNOWN";
+    const connectionState: GatewayStatus["connectionState"] =
+      rawConn === "ONLINE"
+        ? "Connected"
+        : rawConn === "OFFLINE"
+          ? "Not connected"
+          : "Unknown";
+    pendingUploadCount = readNonNegativeInt(gwItem.pending_upload_count);
+    dtnTelemetry = parseDtnTelemetry(gwItem.dtn_queue);
+    trustMode = readOptionalNonBlankString(gwItem.trust_mode);
+    gatewayStatus = {
+      connectionState,
+      detail: `Gateway ${gwId} (${rawConn})${pendingUploadCount !== undefined ? ` Â· Pending ${pendingUploadCount}` : ""}`,
+    };
+    networkNodes.push({
+      id: gwId,
+      name: `Gateway Node (${gwId})`,
+      status: rawConn === "ONLINE" ? "Online" : rawConn === "OFFLINE" ? "Offline" : "Unknown",
+      nodeType: "GATEWAY",
+      transport: "HTTP",
+    });
+  }
+
+  const securityEvents: SecurityEvent[] = securityEventsPayload.items.map((item) => {
+    if (!isRecord(item)) {
+      throw new Error("Contract security event item must be an object.");
+    }
+    return parseSecurityEvent({
+      id: item.event_id,
+      description: item.details ?? item.event_type,
+      time: item.recorded_at ?? item.occurred_at,
+      eventType: item.event_type,
+      severity: item.severity,
+      messageId: item.message_id,
+      reasonCode: item.reason_code,
+      deliveryState: item.delivery_state,
+    });
+  });
+
+  const serverTime =
+    readOptionalNonBlankString(incidentsPayload.server_time) ??
+    readOptionalNonBlankString(gatewayStatusPayload.server_time);
+
+  return {
+    source: "backend",
+    alerts,
+    networkNodes,
+    gatewayStatus,
+    securityFeedStatus: gatewayStatus?.connectionState === "Connected" ? "connected" : "unknown",
+    securityEvents,
+    ...(serverTime ? { serverTime } : {}),
+    ...(pendingUploadCount !== undefined ? { pendingUploadCount } : {}),
+    ...(dtnTelemetry ? { dtnTelemetry } : {}),
+    ...(trustMode ? { trustSummary: { mode: trustMode, localGatewayDecryptionReady: true } } : {}),
+  };
+}
+
+function validateBaseHttpUrl(baseUrl: string): URL {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(DEFAULT_DASHBOARD_PATH, baseUrl);
+  } catch {
+    throw new Error("Configured RESQNET API base URL is invalid.");
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error("RESQNET API base URL must use http or https.");
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error("RESQNET API URL must not embed credentials.");
+  }
+  return parsedUrl;
+}
+
+const GATEWAY_URL_STORAGE_KEY = "resqnet.gateway_url";
+const DEFAULT_POLL_MS = 5_000;
+
+export function normalizeValidatedGatewayUrl(rawUrl: string | null | undefined): string | null {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return null;
+  validateBaseHttpUrl(trimmed);
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function readStoredGatewayUrl(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const raw = window.localStorage?.getItem(GATEWAY_URL_STORAGE_KEY);
+    return normalizeValidatedGatewayUrl(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredGatewayUrl(url: string | null): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (url === null) {
+      window.localStorage?.removeItem(GATEWAY_URL_STORAGE_KEY);
+    } else {
+      window.localStorage?.setItem(GATEWAY_URL_STORAGE_KEY, url);
+    }
+  } catch {
+    // Ignore restricted storage environments cleanly without blocking in-memory URL connection.
+  }
+}
+
+export function readConfiguredEnvApiBaseUrl(): string | null {
+  const raw = import.meta.env.VITE_RESQNET_API_BASE_URL;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return null;
+  }
+  return raw.trim();
+}
+
+export function readConfiguredPollIntervalMs(
+  rawInterval: string | undefined = import.meta.env.VITE_RESQNET_POLL_INTERVAL_MS,
+): number {
+  if (!rawInterval) return DEFAULT_POLL_MS;
+  const parsed = Number.parseInt(rawInterval.trim(), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_POLL_MS;
+  return Math.min(60_000, Math.max(1_000, parsed));
+}
+
+export function createHttpDashboardDataSource(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  endpointPath: string = DEFAULT_DASHBOARD_PATH,
+): DashboardDataSource {
+  validateBaseHttpUrl(baseUrl);
+  const parsedUrl = new URL(endpointPath, baseUrl);
+
+  return {
+    async getDashboardData(): Promise<DashboardData> {
+      const response = await fetchImpl(parsedUrl.toString(), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+      });
+      if (response.status === 404 && endpointPath === DEFAULT_DASHBOARD_PATH) {
+        const [incRes, gwRes, secRes] = await Promise.all([
+          fetchImpl(new URL("/api/v1/incidents", baseUrl).toString(), {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+          }),
+          fetchImpl(new URL("/api/v1/gateways/status", baseUrl).toString(), {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+          }),
+          fetchImpl(new URL("/api/v1/security-events", baseUrl).toString(), {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+          }),
+        ]);
+        if (!incRes.ok || !gwRes.ok || !secRes.ok) {
+          throw new Error(
+            `Dashboard contract fallback failed (HTTP ${incRes.status}/${gwRes.status}/${secRes.status}).`,
+          );
+        }
+        return parseSplitContractOverview(
+          await incRes.json(),
+          await gwRes.json(),
+          await secRes.json(),
+        );
+      }
+      if (!response.ok) {
+        throw new Error(`Dashboard backend request failed with HTTP ${response.status}.`);
+      }
+      const rawJson: unknown = await response.json();
+      return parseBackendDashboardPayload(rawJson);
+    },
+
+    async acknowledgeAlert(messageId: string, note?: string): Promise<DispatcherAckResult> {
+      const cleanId = messageId.trim();
+      if (!cleanId) {
+        throw new Error("Incident message ID is required to acknowledge.");
+      }
+      const ackUrl = new URL(
+        `/api/v1/incidents/${encodeURIComponent(cleanId)}/acknowledge`,
+        baseUrl,
+      );
+      const response = await fetchImpl(ackUrl.toString(), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          dispatcher_id: "command-dispatcher",
+          ...(note && note.trim().length > 0 ? { note: note.trim() } : {}),
+        }),
+        signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to acknowledge SOS ${cleanId} (HTTP ${response.status}).`);
+      }
+      const json: unknown = await response.json();
+      if (!isRecord(json)) {
+        throw new Error("Invalid acknowledgement response from Gateway.");
+      }
+      return {
+        messageId: readRequiredNonBlankString(json, "message_id"),
+        incidentId: readRequiredNonBlankString(json, "incident_id"),
+        acknowledgementId: readRequiredNonBlankString(json, "acknowledgement_id"),
+        acknowledgedAt: readRequiredNonBlankString(json, "acknowledged_at"),
+        acknowledgedBy: readRequiredNonBlankString(json, "acknowledged_by"),
+        ...(readOptionalNonBlankString(json.note) ? { note: readOptionalNonBlankString(json.note) } : {}),
+        ...(typeof json.duplicate === "boolean" ? { duplicate: json.duplicate } : {}),
+      };
+    },
+  };
+}
+
